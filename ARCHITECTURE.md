@@ -1,9 +1,12 @@
 # Krikbuzz Live — Architecture
 
-> Status: **Phase 1 foundation complete** (awaiting developer approval for Phase 2).
-> Sections marked _(planned)_ describe the target design that later phases
-> implement. Nothing marked planned is claimed as built. See
-> `IMPLEMENTATION_STATUS.md` for verified evidence and the phase gate.
+> Status: **Phases 0–2 complete** (Phase 3 and later await explicit developer
+> approval). The scoring engine, PostgreSQL cricket model, read APIs and
+> autonomous `demo` simulator are implemented and verified. Sections marked
+> _(planned)_ describe design for later phases and are not claimed as built.
+> See `IMPLEMENTATION_STATUS.md` for evidence and phase gates, and
+> [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md) for the implemented
+> schema.
 
 ## 1. Principles
 
@@ -15,6 +18,7 @@
    disappear after a crash.
 3. **Replay over trust.** Realtime clients can always recover with
    `GET /api/matches/:id/balls?since=N`; WebSocket is an optimization, not the record.
+   Scorecards are likewise rebuilt by replaying persisted deliveries.
 4. **Server-side authority.** Roles, prediction locks, chat moderation, and admin
    actions are enforced in the API from database state. The SPA is untrusted.
 5. **AI is asynchronous and optional.** The live feed never waits for an LLM.
@@ -43,7 +47,7 @@ flowchart LR
   end
 
   subgraph Workers
-    SIM[Simulator worker<br/>leader lease]
+    SIM[Simulator worker<br/>leader lease + fencing]
     OUT[Outbox publisher]
     AI[AI worker<br/>commentary / summaries]
   end
@@ -68,43 +72,51 @@ flowchart LR
   PUSH --> SPA
 ```
 
+Implemented today: REST API, auth, PostgreSQL cricket scoring model, autonomous
+simulator worker, React SPA and Nginx edge. WebSocket hub, outbox publisher and
+AI worker are Phase 3/5 targets; their boxes remain on the target diagram.
+
 ### Request/data paths
 
-- **Write path:** simulator → PostgreSQL transaction (ball + projection + outbox +
-  AI job + prediction lock state) → outbox publisher → Redis channel → every API
-  instance → WebSockets.
-- **Read path:** SPA → REST for snapshots/history; WebSocket for live deltas.
-- **Reconnect path:** WebSocket subscribe → buffer → REST replay after `since` →
-  drain → de-duplicate → live.
-- **AI path:** persisted job → separate worker → provider call with retries →
-  persisted result → realtime event. Failures produce deterministic factual
-  fallbacks explicitly marked as such.
+- **Write path (Phase 2):** simulator worker → PostgreSQL transaction (ball +
+  projections + outbox rows + next innings/cycle) → commit. Phase 3 adds:
+  outbox publisher → Redis channel → every API instance → WebSockets.
+- **Read path (Phase 2):** SPA → REST for match list/detail, full persisted ball
+  history and replayed scorecards/stats. Phase 3 adds WebSocket live deltas.
+- **Reconnect path (planned, Phase 3):** WebSocket subscribe → buffer → REST
+  replay after `since` → drain → de-duplicate → live.
+- **AI path (planned, Phase 5):** persisted job → separate worker → provider call
+  with retries → persisted result → realtime event. Failures produce deterministic
+  factual fallbacks explicitly marked as such.
 
 ## 3. Repository layout
 
 ```
 backend/
   app/
-    api/routes/       HTTP endpoints (health, auth, matches, predictions, chat, ai, admin)
+    api/routes/       HTTP endpoints (health, auth, matches, admin)
     core/             config, security, rate limiting, logging
-    db/               engine/session, Redis client, models
+    db/               engine/session, Redis client
+    models/           SQLAlchemy models: user, match, scoring (implemented)
     schemas/          Pydantic v2 request/response contracts
-    services/         domain logic (auth, cricket, predictions, chat, AI retrieval)
-    realtime/         WebSocket hub, replay, outbox publisher (Phase 3)
-    simulator/        cricket outcome generator + leader lease (Phase 2)
-    workers/          simulator and AI worker entrypoints
-    ai/               provider interface, Gemini adapter, prompts, guards
+    services/         auth, cricket_engine, scoring_service, match_queries
+    simulator/        demo data, outcome generator, leader lease, runner
+    workers/          simulator_worker entrypoint (ai worker planned)
+    realtime/         WebSocket hub, replay, outbox publisher (planned Phase 3)
+    ai/               provider interface, prompts, guards (planned Phase 5)
     middleware/       request id, security headers
     utils/
-  migrations/         Alembic revisions (committed)
-  tests/              integration-first Pytest suite
+  migrations/         Alembic revisions (0001_users, 0002_cricket committed)
+  tests/              integration-first Pytest suite + independent reference replay
 frontend/
   src/{app,components,pages,layouts,hooks,services,store,types,utils,styles}
-scripts/              seed_admin.py, websocket_load_test.py
-docs/                 protocol notes, test reports, deployment notes
+scripts/              seed_admin.py, websocket_load_test.py (planned Phase 7)
+docs/                 DATABASE_SCHEMA.md and later protocol/report notes
 ```
 
-## 4. Current implementation (Phase 1)
+## 4. Current implementation (through Phase 2)
+
+### Phase 1 — foundation and accounts
 
 - FastAPI app factory with liveness (`GET /api/health` → exactly
   `{"status":"ok"}`) and readiness (`GET /api/health/ready`) endpoints, request-ID
@@ -124,78 +136,151 @@ docs/                 protocol notes, test reports, deployment notes
 - Admin bootstrap `scripts/seed_admin.py` (environment-driven, atomic upsert,
   rotates admin password, minimum 12-char admin password) and admin-only
   `GET /api/admin/overview` with live role counts.
-- `GET /api/matches` returns the honest empty list `[]` until Phase 2 persists
-  matches.
 - React/Vite/TypeScript/Tailwind shell with dark broadcast design, landing page
-  bound to `/api/matches` (loading, error, honest empty state and match-card
-  rendering), login/signup forms, session persistence via Zustand, TanStack Query
-  and typed API services, API-revalidated admin route guard and protected admin
-  overview page. Features on the landing page are labelled as a phase roadmap,
-  never as shipped functionality.
+  bound to `/api/matches` (loading, error, empty state and real match-card
+  rendering including team scores from the API), login/signup forms, session
+  persistence via Zustand, TanStack Query and typed API services, API-revalidated
+  admin route guard and protected admin overview page.
 - Nginx production frontend image: SPA fallback, `/api` and `/ws` proxy to the
   backend service, `/healthz`, gzip, CSP and security headers, immutable hashed
   assets.
-- Isolated Docker Compose project `krikbuzz-live` (dedicated containers, network
-  `krikbuzz-live-net`, volumes `krikbuzz-live-pgdata` / `krikbuzz-live-redisdata`,
-  host ports 55432/56379/8000/5173) with backend entrypoint running Alembic.
-  `simulator` and `ai-worker` are defined under profile `workers` for Phase 2/5
-  but their commands do not exist yet.
 
-Not yet implemented: cricket engine, simulator, WebSockets, predictions, chat, AI,
-PWA, push, voice. See `IMPLEMENTATION_STATUS.md`.
+### Phase 2 — cricket engine, scoring APIs and autonomous simulator
+
+- **Schema (`0002_cricket`):** `matches`, `match_cycles`, `teams`, `players`,
+  `innings`, `balls` and `outbox_events`. Full column, constraint and index
+  reference is in [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md).
+- **Pure scoring engine** (`app/services/cricket_engine.py`): no DB/network
+  access; validates deliveries, applies T20 rules to the innings projection,
+  rotates strike, handles over-end swap and new-batter placement (including
+  run-outs at either end and on extras), completes innings at 10 wickets / 120
+  legal balls / target reached, formats overs from legal balls, calculates run
+  rate, and independently replays persisted balls into full scorecards
+  (batting, bowling with maidens/economy, extras, fall of wickets, current over,
+  current striker/non-striker/bowler and `needs_new_bowler`).
+- **Transactional persistence** (`app/services/scoring_service.py`):
+  - `ensure_demo_match` uses a transaction-scoped advisory lock and row locks to
+    initialize match `demo`, two teams, 22 players, cycle 1, innings 1 and
+    lifecycle outbox events idempotently.
+  - `record_delivery` / `generate_delivery` lock the match row, then the live
+    cycle/innings, validate the delivery, insert the ball with its global
+    `seq`, update the innings projection, insert outbox rows and — when an
+    innings/cycle ends — create the next innings/cycle and its lifecycle rows in
+    one transaction. The caller owns commit/rollback.
+  - Bowler rules enforced in persistence: a new bowler is chosen only for
+    delivery 1 of an over, must be a bowling option, cannot bowl the previous
+    over, and is capped at 4 overs (24 legal balls). Mid-over deliveries retain
+    the current bowler, including after an illegal delivery at over start.
+  - Fencing: `claim_fencing_token` requires a strictly newer token than the
+    match row; generated/recorded simulator writes pass their token and are
+    rejected with `StaleSimulatorLeaseError` if it does not equal the DB row.
+- **Autonomous simulator** (`app/simulator/`, `app/workers/simulator_worker.py`):
+  - Separate worker process started by its own Compose service (`simulator`),
+    using the backend image with a worker entrypoint; it does not depend on any
+    browser connections.
+  - Redis leader lease (`krikbuzz:simulator:leader`) via atomic Lua scripts for
+    acquire, renew and owner-checked release; fencing counter
+    `krikbuzz:simulator:fence`; heartbeat `krikbuzz:simulator:heartbeat`.
+  - Only a lease holder claims the next fencing token in PostgreSQL and writes.
+    Failed acquire attempts do not consume fencing tokens. On stale token or
+    loss of lease, the worker stops writing, releases, and resynchronizes
+    Redis's fence floor with PostgreSQL's committed token so a Redis data loss
+    cannot reuse an old token.
+  - Default interval 2.5 seconds (settings enforce `0 < interval <= 3.0` and
+    lease TTL `> 2.0`), measured persisted gaps around 2.55 seconds in Docker.
+    On startup it resumes entirely from persisted PostgreSQL state (striker,
+    non-striker, bowler, over/delivery, batting order, innings/cycle), so a
+    restart continues the global `seq` without duplicates. On graceful stop it
+    releases the lease; logs never print credentials or connection URLs.
+  - State-aware probabilistic outcome generator (`DemoOutcomeGenerator`) chooses
+    runs, boundaries, wides, no-balls, byes, leg-byes, wickets and eligible
+    bowlers from locked live `DeliveryContext`; separate from scoring/persistence.
+- **Read APIs** (`app/api/routes/matches.py`, `app/services/match_queries.py`):
+  `GET /api/matches`, `GET /api/matches/{id}` (backward-compatible extra),
+  `GET /api/matches/{id}/balls?since=N` (all persisted balls after `since` in
+  ascending `seq`, no page limit), `GET /api/matches/{id}/scorecard?cycle=N`
+  (replayed from persisted balls), `GET /api/matches/{id}/stats?cycle=N`, and
+  admin-only `POST /api/matches/{id}/simulate` (1–20 sequential deliveries
+  through the same validated persistence service; fan tokens get `403`,
+  unauthenticated `401`). `GET /api/health` remains exactly `{"status":"ok"}`.
+- **Compose:** `simulator` is active by default (not under a profile), depends
+  on healthy db/redis/backend, and has a heartbeat health check. `backend` and
+  `simulator` share `x-backend-env` including `SIMULATOR_*` settings.
+  `ai-worker` remains a profiled placeholder for Phase 5.
+
+### Not yet implemented
+
+WebSocket endpoint/replay pipeline, outbox publisher, predictions and
+leaderboard, moderated chat, grounded AI commentary/Ask-the-Match/summaries,
+PWA/service worker/Web Push/voice. See `IMPLEMENTATION_STATUS.md`.
 
 ## 5. Data model
 
-### Implemented
+### Implemented (Phase 2)
 
-`users`
+| Table | Purpose |
+|---|---|
+| `users` | Accounts and server-side roles (Phase 1). |
+| `matches` | Match container; `id = 'demo'` across all cycles; `fencing_token`. |
+| `match_cycles` | One T20 match episode; monotonic `cycle_number`; older cycles preserved; one live cycle per match via partial unique index. |
+| `teams` / `players` | Two teams, 11 players each; batting and bowling orders; bowling option order. |
+| `innings` | Live score projection + current striker/non-striker/bowler state; one live innings per cycle via partial unique index. |
+| `balls` | Raw persisted deliveries; global identity `seq`; over/delivery positions and complete run/extra/wicket fields. |
+| `outbox_events` | Transactional outbox rows for match/cycle/innings lifecycle and each ball; uniquely tied to a ball via nullable unique `ball_id`; currently unpublished (Phase 3 publishes). |
 
-| column | type | notes |
-|---|---|---|
-| id | uuid PK | generated server-side |
-| email | varchar(320) | stored lowercase, **unique** |
-| name | varchar(80) | display name |
-| password_hash | varchar(255) | Argon2id |
-| role | varchar(16) | `fan` or `admin`, CHECK constraint, default `fan` |
-| is_active | boolean | revoked accounts fail auth |
-| created_at / updated_at | timestamptz | UTC, server defaults |
+Key implemented constraints (full list in
+[`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md)):
 
-### Planned tables
+- `balls.seq` is a PostgreSQL identity (monotonic, never reset, global across
+  matches), unique `(match_id, seq)`, with unique delivery positions
+  `(innings_id, over_number, delivery_in_over)` and unique legal-ball position
+  `(innings_id, over_number, legal_ball_in_over)` where `is_legal`.
+- Check constraints enforce legal run values, extras consistency, legality vs
+  extra type, wide/no-ball illegality, wicket-field consistency, innings/cycle
+  state vs completion timestamp, and projection ranges.
+- `match_cycles`: unique `(match_id, cycle_number)` + partial unique one live
+  cycle per match. `innings`: unique `(cycle_id, innings_number)` + partial
+  unique one live innings per cycle.
+- Score projections on `innings` exist for cheap reads but `/scorecard` and
+  `/stats` replay raw balls; integration tests independently recompute every
+  displayed figure and assert exact agreement.
 
-`matches`, `match_cycles`, `innings`, `balls`, `predictions`,
-`prediction_scores`, `chat_messages`, `outbox_events`, `ai_commentary`, `ai_jobs`,
+### Planned tables (later phases)
+
+`predictions`, `prediction_scores`, `chat_messages`, `ai_jobs`, `ai_commentary`,
 `innings_summaries`, `push_subscriptions`.
 
 Key constraints planned:
 
-- `balls.seq` globally unique, monotonically increasing, **never reset**.
-- `(match_id, cycle, innings, over_number, ball_in_over, delivery_index)` unique to
-  make delivery insertion idempotent.
 - One prediction per `(user_id, match_id, cycle, innings, over_number)`.
-- One scoring row per prediction (`prediction_id` unique).
-- One commentary row per ball (`ball_id` unique).
-- One innings summary per innings.
-- Unique outbox event per ball; index on unpublished events.
+- One scoring row per prediction (`prediction_id` unique), exactly-once over
+  settlement.
+- One commentary row per ball (`ball_id` unique); one innings summary per innings.
 - All timestamps `timestamptz` in UTC.
-
-Score projections are stored on `innings`/`match_cycles` for fast reads but every
-displayed statistic must be reproducible by replaying `balls`. A future verification
-test will recompute scorecards from raw deliveries and compare.
 
 ## 6. Sequence strategy
 
-- `balls.seq` comes from a PostgreSQL sequence (`BIGINT`), never from Redis and never
-  reset between match cycles. `demo` keeps its id while cycles increment.
-- The unique sequence is assigned inside the same transaction that inserts the ball
-  and outbox event.
-- Outbox rows carry the same `seq`. The publisher orders by `seq` and publishes
-  events for a match in order; consumers and clients tolerate duplicates.
-- Clients track `lastSeq` and ignore any event with `seq <= lastSeq`. A detected gap
-  triggers REST replay; the WebSocket is not trusted to be complete.
-- Global ordering (not per-match) is intentional: it gives one monotonic cursor for
-  replay and outbox auditing. Per-match filtering happens in queries.
+- `balls.seq` is a PostgreSQL identity sequence (`BIGINT`), never from Redis and
+  never reset between match cycles; `demo` keeps its id while `cycle_number`
+  increments.
+- A delivery is inserted with its `seq` in the same transaction as its
+  projection updates and outbox rows. The global sequence means older cycles and
+  even other matches share one monotonic cursor space; queries filter by
+  `match_id`.
+- Because PostgreSQL sequences are non-transactional, a bug/constraint failure
+  that rolls back after allocation can leave a gap. Clients and consumers treat
+  `since` as a cursor (`seq > since`) and must not derive counts from
+  `last_seq - since` or assume gaplessness.
+- Outbox rows carry the ball `seq` on `ball` events (and `innings_completed`
+  rows reference the completing ball's `seq`); lifecycle events written before
+  any delivery (`match_started`, `cycle_started`, `innings_started`) and
+  `cycle_completed` have `seq = NULL`. Phase 3's publisher orders events using
+  PostgreSQL `outbox_events.id` plus per-match `seq` where needed.
+- Phase 3 clients will track `lastSeq` and ignore any event with `seq <= lastSeq`;
+  a detected gap triggers REST replay, because WebSocket is not trusted to be
+  complete.
 
-## 7. Transactional outbox and realtime delivery _(planned, Phase 3)_
+## 7. Transactional outbox and realtime delivery _(Phase 2 persisted; publisher/WebSocket planned for Phase 3)_
 
 ```mermaid
 sequenceDiagram
@@ -207,8 +292,8 @@ sequenceDiagram
   participant B as API instance B
   participant C as Fan WebSocket
 
-  S->>DB: BEGIN; insert ball(seq); update score; insert outbox(seq); COMMIT
-  P->>DB: SELECT unpublished ORDER BY seq FOR UPDATE SKIP LOCKED
+  S->>DB: BEGIN; lock match/cycle/innings; insert ball(seq); update projection; insert outbox rows; next innings/cycle; COMMIT
+  P->>DB: SELECT unpublished ORDER BY id FOR UPDATE SKIP LOCKED (Phase 3)
   P->>R: PUBLISH match:{id} event
   P->>DB: mark published
   R-->>A: event
@@ -216,14 +301,19 @@ sequenceDiagram
   A-->>C: {"type":"ball","seq":N,...}
 ```
 
-- The outbox publisher runs as its own worker; it may batch, but per-match order is
-  preserved. Publishing is at-least-once; idempotency is at the client and consumer.
-- Redis Pub/Sub is fire-and-forget. If a fan is disconnected or an instance misses
-  an event, PostgreSQL replay repairs it.
-- Slow clients: bounded per-connection queue; if the queue overflows, the server
-  closes the socket with a retryable code and the client reconnects with `since`.
+- **Implemented now:** every write stores its outbox rows atomically with the
+  state change (`match_started`, `cycle_started`, `innings_started`, `ball`,
+  `innings_completed`, `cycle_completed`). Nothing publishes them yet;
+  `published_at` remains `NULL` and no WebSocket endpoint exists. Outbox failures
+  cannot leave partial state because all rows share the transaction.
+- **Planned Phase 3:** a dedicated outbox publisher worker publishes
+  unpublished rows to Redis Pub/Sub (at-least-once, per-match order preserved),
+  marks `published_at`, and slow WebSocket clients recover via PostgreSQL
+  replay. Publishing is at-least-once; idempotency is at the consumer and
+  client. Redis Pub/Sub is fire-and-forget; PostgreSQL replay repairs missed
+  events.
 
-### WebSocket reconnect algorithm (contract)
+### WebSocket reconnect algorithm (contract, planned Phase 3)
 
 1. Client opens `/ws?matchId=<id>&since=<lastSeq>` (optional JWT for identity).
 2. Server validates match/params; optional token authentication.
@@ -235,35 +325,101 @@ sequenceDiagram
 8. Server switches to live streaming; duplicates are ignored by the client too.
 
 The replay query is never started before the live subscription exists, which closes
-the race between "read history" and "start live". Tests will inject deliveries during
-catch-up to prove no gap or duplicate.
+the race between "read history" and "start live". Phase 3 tests will inject
+deliveries during catch-up to prove no gap or duplicate.
 
-## 8. Simulator _(planned, Phase 2)_
+## 8. Simulator (implemented, Phase 2)
 
-- T20 match, two realistic rosters, match id exactly `demo`.
-- Produces a delivery at least every 3 seconds (target ~2.5s) regardless of fans.
-- Legal-ball/extra rules, strike rotation, over and innings completion, wickets,
-  new cycle when both innings finish. Older cycles persist.
-- Each delivery commits ball + projection + outbox + jobs atomically.
-- Redis lease (`SET key token NX PX ttl`) renewed by the leader; a fencing token is
-  checked in the write transaction so a paused old leader cannot double-write.
-- Recovery: on startup, resume from persisted match state; if the lease is lost,
-  stop writing and retry acquisition with backoff.
+- T20 match id exactly `demo`; two teams with 11-player realistic fictional
+  rosters (Mumbai Mavericks, Chennai Chargers); six bowling options per team.
+- Dedicated worker process (`python -m app.workers.simulator_worker`) run by the
+  `simulator` Compose service with the backend image. It runs independently of
+  API requests and browser connections.
+- Produces and persists one delivery per `SIMULATOR_INTERVAL_SECONDS` (default
+  **2.5s**; enforced `<= 3.0`). Observed Docker timestamps persisted every
+  ~2.55s; the gap only exceeded 3s during a deliberate container stop/restart
+  test, after which the loop resumed immediately at the next `seq`.
+- **Leader election and fencing:**
+  - `LeaderLease` (`app/simulator/lease.py`) uses atomic Redis Lua scripts:
+    acquire only when the lease key is absent (allocating the fence token with
+    `INCR` after the free check, so failed contenders never consume tokens),
+    renew only while the stored owner value matches, release only if still
+    owner.
+  - Redis keys: lease `krikbuzz:simulator:leader` value `<token>:<owner>`,
+    fence counter `krikbuzz:simulator:fence`, heartbeat
+    `krikbuzz:simulator:heartbeat` value `<token>:<deliveries>`.
+  - After acquiring a lease token, the worker claims it in PostgreSQL
+    (`matches.fencing_token`, strictly newer; equal/older rejected). Every
+    simulator delivery passes the token; `record_delivery` checks equality under
+    the match row lock, so a paused old leader's write fails after a new leader
+    claims a newer token.
+  - If the Redis fence counter is lost/lags behind PostgreSQL (e.g. Redis
+    restart), the worker releases, calls `ensure_fence_at_least(db_token)` and
+    retries; the next acquired token is above the DB floor. Lease loss on renew
+    stops writes and re-enters contention.
+  - Lease TTL default 10s renewed before each delivery; failure of Redis
+    acquisition/renewal fails closed for writes.
+- **Recovery:** on startup the worker idempotently ensures the demo match/rosters
+  and live innings from PostgreSQL, then resumes from locked persisted state
+  (score, legal balls, striker/non-striker, current bowler, next batting order,
+  over/delivery, innings/cycle). Delivery outcomes are chosen from that state,
+  never from in-memory ball history.
+- **Cycle rollover:** when the chasing innings ends, the completing ball stays
+  in the old cycle; that transaction marks the innings/cycle completed, writes
+  `innings_completed`/`cycle_completed` outbox rows, and creates the next live
+  cycle + innings 1. The next delivery gets the next global `seq`.
+- **Shutdown:** on SIGTERM/SIGINT the worker finishes any in-flight transaction,
+  logs its persisted count, releases the Redis lease if still owned and exits.
+- **Admin simulate:** `POST /api/matches/demo/simulate` is an explicit,
+  authenticated admin action that persists 1–20 sequential deliveries through
+  the same scoring service and row locks. It does not participate in the
+  simulator leader lease (it is not an autonomous simulator instance).
 
-## 9. Cricket engine _(planned, Phase 2)_
+## 9. Cricket engine (implemented, Phase 2)
 
-- Delivery types: dot, 1/2/3, four, six, wide, no-ball, bye, leg-bye, wicket,
-  run-out, and other valid dismissals.
-- Wides and no-balls are illegal deliveries (no ball-count increment); byes and
-  leg-byes are legal. Extras count to the team total; batter runs stay separate.
-- Over display uses `completedOvers.balls` (e.g. `5.1`), never decimal tenths.
-- Run rate uses legal balls only: `runs / (legal_balls / 6)`.
-- Strike rotation from odd batter runs and end-of-over swap; new batter takes the
-  correct end after a dismissal; run-outs handle the dismissed end explicitly.
-- Scorecards: batting (runs, balls, fours, sixes, SR, dismissal), bowling (overs,
-  maidens, runs, wickets, economy), extras breakdown, fall of wickets.
-- Concurrency: innings row locked (`SELECT ... FOR UPDATE`) for scoring writes;
-  unique delivery key prevents duplicate application under retries.
+Pure module `backend/app/services/cricket_engine.py`; persistence and
+simulation are separate modules.
+
+- **Deliveries:** batter runs `0,1,2,3,4,6`; extras `wide`, `no_ball`, `bye`,
+  `leg_bye`. Wides and no-balls are illegal and do not increment legal balls;
+  byes and leg-byes are legal. No-ball can combine the 1-run penalty with batter
+  runs; a wide cannot carry batter runs.
+- **Runs:** `total_runs = batter_runs + extra_runs`; team total sums deliveries;
+  extras split into wides/no-balls/byes/leg-byes. Wides and no-balls are charged
+  to the bowler; byes and leg-byes are not.
+- **Overs and run rate:** `format_overs(legal_balls)` uses legal-ball notation
+  (`0.0`, `0.1`, `1.0`, `1.1`); `run_rate = runs / (legal_balls / 6)`.
+- **Strike/over state:** odd running runs rotate strike; the wide/no-ball
+  penalty run is excluded from running parity; over end (6th legal ball) swaps
+  ends; illegal deliveries do not end the over; a new batter replaces the
+  dismissed end. Run-outs accept `dismissed_end` striker/non-striker, including
+  on wides/no-balls, and apply completed-run crossing before placing the
+  incoming batter; over-end swap is applied after wicket replacement.
+- **Dismissals:** `bowled`, `caught`, `lbw`, `run_out`, `stumped`, `hit_wicket`.
+  Bowler credit applies to all except `run_out`. Run-outs are handled on both
+  ends and on extras; other wicket types are restricted to legal deliveries
+  (stumped-off-a-wide and other non-legal combinations are not modelled).
+- **Innings/cycle completion:** 10 wickets, 120 legal balls, or target reached
+  for the chase. First innings produces a `Runs/Wickets (x.y overs)` summary and
+  sets the target `runs + 1`; the second innings produces a win margin
+  (runs/wickets), tie, or chase summary. A new cycle starts immediately.
+- **Scorecard replay:** `replay_innings` reads raw balls and rosters only and
+  builds batting lines (did-bat, runs, balls faced excluding wides, fours,
+  sixes, strike rate, dismissal/bowler), bowling lines (overs, legal balls,
+  maidens, runs conceded, wickets, wides, no-balls, economy), extras, fall of
+  wickets, current-over deliveries, current striker/non-striker/bowler and
+  `needs_new_bowler`. Byes/leg-byes do not spoil a maiden; wides/no-balls do.
+- **Persistence integration:** match row lock → cycle/innings row locks;
+  unique delivery/legal-position constraints and sequence backstop duplicates;
+  `DeliveryContext` handed to the simulator chooser while locks are held so
+  outcomes and bowler choices reflect the exact state being updated. Bowler
+  eligibility: six bowling options per side, no consecutive overs, maximum 4
+  overs per innings.
+- **Documented modelling limits:** no free hits, overthrows beyond explicit
+  extra runs, substitutions, retired hurt, obstruction/timed-out, DLS or Super
+  Over; non-run-out dismissals only on legal balls; extras/parity follow the
+  simplified convention above. These limits are covered in tests and noted in
+  `IMPLEMENTATION_STATUS.md`.
 
 ## 10. Predictions _(planned, Phase 4)_
 
@@ -277,7 +433,7 @@ catch-up to prove no gap or duplicate.
 - Leaderboard aggregates scores with rank, points, predictions, correct count and
   accuracy; a realtime event refreshes it.
 
-## 11. Chat and moderation _(planned, Phase 4–5)_
+## 11. Chat and moderation _(planned, Phase 5)_
 
 - Authenticated POST; text length validated; persisted before broadcast.
 - Redis sliding-window limiter: 5 messages per user per rolling 10 seconds; 6th is
@@ -310,14 +466,19 @@ are asynchronous via a persistent `ai_jobs` queue.
 - JWT HS256 with strong secret, issuer/audience validation, expiry, and `jti`
   revocation in Redis on logout. Production startup rejects placeholder secrets.
 - Authorization reads the user and role from PostgreSQL per request; inactive users
-  are rejected. Admin routes use a dedicated dependency; simulation is admin-only.
+  are rejected. Admin routes use a dedicated dependency; simulation is admin-only
+  (fans receive `403`, unauthenticated callers `401`; tested).
 - Signup always creates `fan`; a submitted `role` is ignored (tested).
 - Pydantic validation on every input; SQLAlchemy parameterized queries only.
 - CORS allow-list, security headers, request IDs, bounded body sizes, rate limits.
+- Simulator leadership is lease- and fence-protected; stale tokens are rejected
+  by PostgreSQL under the match row lock, and Redis outage fails closed for
+  acquisition/renewal.
 - Login uses a dummy Argon2 verification for unknown emails to reduce timing leaks.
 - Frontend renders text through React escaping; no `dangerouslySetInnerHTML`.
 - Secrets only via environment; `.env*` ignored; admin bootstrap reads env and
-  prints no credentials.
+  prints no credentials. Simulator logs contain sequence/score/error context, not
+  environment URLs or credentials (verified in container logs).
 - The frontend route guard revalidates `/api/auth/me` and redirects non-admins,
   but this is UX only; every admin API endpoint enforces the database role.
 - Phase 1 auth rate limiting fails open if Redis is unavailable (availability
@@ -329,21 +490,25 @@ token-in-JSON API contract. This is XSS-exposed; mitigations are a strict CSP,
 React escaping, short token lifetime, and logout revocation. A production hardening
 step would use an HttpOnly cookie/BFF while keeping the contract response.
 
-## 14. Deployment _(Phase 1 local stack ready; production is Phase 8)_
+## 14. Deployment _(Phase 1–2 local stack; production is Phase 8)_
 
 - Docker Compose project `krikbuzz-live`: PostgreSQL 16, Redis 7, backend
-  (`Dockerfile.backend`, Alembic on start), frontend (Nginx multi-stage image).
-  All four have health checks. Compose project name, containers, bridge network
-  and named volumes are unique so the stack is isolated from other local Docker
-  projects.
+  (`Dockerfile.backend`, Alembic on start), frontend (Nginx multi-stage image),
+  and Phase 2 `simulator` worker. All five have health checks.
+- The `simulator` service uses the backend image with
+  `entrypoint: ["python", "-m", "app.workers.simulator_worker"]`, depends on
+  healthy db/redis/backend, and is health-checked through the Redis heartbeat
+  key. It is not gated behind a profile. `ai-worker` remains a profiled
+  placeholder for Phase 5.
 - Nginx serves the SPA and proxies `/api` and `/ws` to the backend, giving
   same-origin requests; it adds CSP/security headers and SPA fallback, and exposes
   `/healthz` for the container health check.
 - Local host ports are isolated (`55432` PostgreSQL, `56379` Redis, `8000` API,
   `5173` web) and configurable through `.env`, so the project does not collide
   with other local databases.
-- `simulator` and `ai-worker` Compose services are defined under profile
-  `workers` for Phase 2/5 and are not started in the default stack.
+- The local stack has been rebuilt with the Phase 2 backend/simulator images and
+  verified end to end (simulator cadence, lease/fence, restart continuity,
+  API/Nginx reads, replayed scorecard agreement).
 - Production requires external managed PostgreSQL/Redis (or durable volumes), a
   strong `SECRET_KEY`, explicit CORS origins, HTTPS/WSS termination and
   long-running workers. No paid resource will be provisioned without developer
@@ -355,8 +520,11 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
   across instances with sticky-free Redis fan-out.
 - One Redis channel per match; each instance subscribes once and fans out locally.
   At very high fan counts, shard channels by match and use dedicated pub/sub nodes.
-- PostgreSQL: index `balls(match_id, seq)`; partition large ball/outbox tables by
-  cycle if needed; read replicas for history; score projections avoid full scans.
+- PostgreSQL: index `balls(match_id, seq)` via per-match lookups and
+  `balls(innings_id, seq)`; `match_id` filter plus unique `(match_id, seq)`.
+  Scorecard replay currently loads all balls for a cycle per request, which is
+  small for T20 demo scale; production can cache/snapshot cycle scorecards or
+  add read replicas. Partition large ball/outbox tables by cycle if needed.
 - Outbox publisher uses `FOR UPDATE SKIP LOCKED` so multiple publishers can drain
   safely while preserving per-match order via partition keys.
 - Rate limits and leases live in Redis; keys are namespaced and TTL-bound.
@@ -365,15 +533,18 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
 - Slow WebSocket clients are disconnected and recover via replay; per-connection
   queues are bounded.
 - Bottlenecks to watch: Redis Pub/Sub fan-out bandwidth, PostgreSQL write rate for
-  deliveries (low for cricket), outbox drain latency, and AI provider quotas.
+  deliveries (low for cricket), outbox drain latency, AI provider quotas and
+  per-request replay cost for very long histories.
 
 ## 16. Trade-offs
 
 | Decision | Benefit | Cost |
 |---|---|---|
-| Global `seq` for all matches | one replay cursor, simple outbox | per-match filters needed; gaps across matches are normal |
-| PostgreSQL projections + raw balls | fast reads, auditable source | projection code must stay consistent (verified by replay tests) |
-| Redis Pub/Sub (not Streams) | simple, low latency, matches requirement | no durability; PostgreSQL replay is mandatory |
+| Global `seq` for all matches | one monotonic cursor, simple outbox ordering | per-match filters needed; gaps across matches/rollbacks are normal; not gapless |
+| PostgreSQL projections + raw balls, scorecard APIs replay balls | fast match-list reads, auditable source; tests prove agreement | replay cost grows with history (fine at T20 scale) |
+| Redis Pub/Sub (not Streams) | simple, low latency, matches requirement | no durability; PostgreSQL replay is mandatory (Phase 3) |
+| Redis leader lease + PostgreSQL fencing token | single autonomous writer, safe takeover after pause/Redis loss | extra DB write only on leader claim |
+| Probabilistic state-aware simulator | realistic varied T20 outcomes without an external feed | not a deterministic replay of a real match; RNG seed not persisted |
 | JWT in localStorage | contract-compatible, simple | XSS exposure; mitigated, documented |
 | AI async queue | live feed never blocks | commentary can lag; fallback text required |
 | Monorepo | shared docs/scripts, simple deploy | frontend/backend toolchains in one repo |
@@ -386,11 +557,18 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
 - Redis container: `krikbuzz-live-redis-1` on `localhost:56379`.
 - Backend container: `krikbuzz-live-backend-1` on `http://localhost:8000`
   (`/docs` for OpenAPI), built from `Dockerfile.backend`.
+- Simulator container: `krikbuzz-live-simulator-1` (worker entrypoint, no host
+  port), auto-started with the default stack; health is the Redis heartbeat.
 - Frontend container: `krikbuzz-live-frontend-1` on `http://localhost:5173`
   (Nginx serving the production SPA and proxying `/api` and `/ws`).
 - Local dev (outside app containers): Vite on `http://localhost:5173` proxies
   `/api` and `/ws` to `http://127.0.0.1:8000`; FastAPI/Uvicorn runs locally with
-  `backend/.venv`.
+  `backend/.venv`; run the simulator locally with
+  `python -m app.workers.simulator_worker` after `alembic upgrade head` and
+  against the host-mapped `DATABASE_URL` / `REDIS_URL`.
+- Simulator settings (`.env.example`): `SIMULATOR_INTERVAL_SECONDS=2.5`,
+  `SIMULATOR_LEASE_TTL_SECONDS=10`, `SIMULATOR_RETRY_SECONDS=1`.
 - Tests use a separate PostgreSQL database (`krikbuzz_test` on port 55432) and
   Redis database 15; the test suite creates the database, runs Alembic migrations
-  and flushes state between tests.
+  and truncates/flushes state between tests. They never touch the `krikbuzz`
+  development database data.

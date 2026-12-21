@@ -88,7 +88,12 @@ async def migrated_database():
 @pytest.fixture(autouse=True)
 async def clean_state(migrated_database):
     async with get_engine().begin() as connection:
-        await connection.execute(text("TRUNCATE TABLE users RESTART IDENTITY CASCADE"))
+        await connection.execute(
+            text(
+                "TRUNCATE TABLE users, outbox_events, balls, innings, players, "
+                "teams, match_cycles, matches RESTART IDENTITY CASCADE"
+            )
+        )
     redis = get_redis()
     await redis.flushdb()
     yield

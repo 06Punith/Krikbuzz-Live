@@ -2,34 +2,36 @@
 
 A live T20 cricket match centre built for **India AI Open Round 2 — Full Stack Developer (Build)**.
 
-> **Current status: Phase 0 and Phase 1 complete.** Accounts, server-side roles, the
-> isolated Docker stack and the React shell are live against real FastAPI,
-> PostgreSQL and Redis services. The cricket engine, simulator, realtime
-> delivery, predictions, moderated chat and grounded AI arrive in later phases
-> and require explicit developer approval before work starts. See
+> **Current status: Phases 0, 1 and 2 complete.** Accounts, server-side roles,
+> the isolated Docker stack, the T20 cricket scoring engine, persisted match/ball
+> history APIs and the autonomous `demo` simulator are live against real FastAPI,
+> PostgreSQL and Redis services. The realtime outbox/WebSocket delivery,
+> predictions, moderated chat and grounded AI arrive in later phases and require
+> explicit developer approval before work starts. See
 > [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) for the phase-by-phase
 > source of truth.
 
 ## What works today
 
-| Area | Phase 1 delivery |
+| Area | Delivery through Phase 2 |
 |---|---|
 | API | `GET /api/health` returns exactly `{"status":"ok"}`. Readiness at `/api/health/ready` probes PostgreSQL and Redis. |
 | Accounts | Signup, login, `GET /api/auth/me` and logout with JWT (`HS256`) and Argon2id password hashing. |
 | Security | Every authenticated request reloads the user and role from PostgreSQL. New signups are always `fan`; a submitted `role` is ignored. Admin routes return `403` for fans. Logout revokes the token's `jti` in Redis until expiry. Auth endpoints are rate limited with an atomic Redis sliding window (`429` + `Retry-After`). |
-| Admin | Environment-driven `scripts/seed_admin.py` and an admin-only `GET /api/admin/overview` with live account totals. |
-| Frontend | Responsive dark broadcast theme with landing page, real `/api/matches` loading/empty/error states, login/signup forms, session persistence, route guards and a protected admin console. |
-| Docker | Isolated Compose stack named `krikbuzz-live` with dedicated containers, network, volumes and host ports. |
+| Scoring engine | Pure T20 rule engine: legal/illegal deliveries, runs, wides, no-balls, byes, leg-byes, all six wicket types including run-outs at either end, strike rotation, over-end swap, new-batter placement, innings completion at 10 wickets / 20 overs / target, scorecards (batting, bowling with maidens/economy, extras, fall of wickets, current over). |
+| Autonomous simulator | Dedicated `simulator` worker persists deliveries for match id `demo` every ~2.5s (≤3s) using two 11-player fictional teams, independent of browser connections. Redis leader lease + fence with a PostgreSQL fencing token guarantees a single writer; restarts resume from persisted state and keep the global `seq` increasing. |
+| Read APIs | `GET /api/matches` lists persisted matches with team scores; `GET /api/matches/:id`; `GET /api/matches/:id/balls?since=N` returns every persisted ball after `since` in ascending `seq` (no page limit); `GET /api/matches/:id/scorecard` and `/stats` replay persisted balls. Admin-only `POST /api/matches/:id/simulate` persists 1–20 deliveries. |
+| Persistence | PostgreSQL source of truth with Alembic migration `0002_cricket` (`matches`, `match_cycles`, `teams`, `players`, `innings`, `balls`, transactional `outbox_events`). Schema reference: [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md). |
+| Admin | Environment-driven `scripts/seed_admin.py`, admin-only `GET /api/admin/overview` with live account totals and admin-only match simulation. |
+| Frontend | Responsive dark broadcast theme with landing page bound to real `/api/matches` (match cards now receive live simulated scores), login/signup forms, session persistence, route guards and protected admin console. |
+| Docker | Isolated Compose project named `krikbuzz-live` with five default services (`db`, `redis`, `backend`, `frontend`, `simulator`), dedicated network, volumes and host ports. |
 
-`GET /api/matches` currently returns `[]` from the real backend because no match
-has been simulated yet. This is intentional — no fake scores or matches are
-shown. The landing page labels the full product blueprint as a phase roadmap.
-
-Not yet implemented: cricket engine, autonomous simulator, ball history
-endpoint, transactional outbox, WebSocket hub, predictions, leaderboard, fan
-chat, moderation, AI commentary, Ask the Match, PWA/push/voice and production
-deployment. See the roadmap table in
-[`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md).
+`GET /api/matches` returns `[]` only when the database has no persisted matches
+(for example a fresh database queried without the simulator). The default Docker
+stack starts the simulator automatically, which idempotently initializes `demo`,
+so the landing page shows real persisted scores — never fabricated data.
+Outbox rows are written with every state change but are not yet published; the
+WebSocket endpoint, predictions, leaderboard, chat and AI are not built yet.
 
 ## Stack
 
@@ -38,6 +40,8 @@ deployment. See the roadmap table in
   Inter fonts, Vitest + Testing Library.
 - **Backend:** FastAPI, Pydantic v2, SQLAlchemy 2 (async), Alembic, PostgreSQL 16,
   Redis 7, asyncpg, redis-py, PyJWT, pwdlib/Argon2id, Pytest, Ruff, mypy.
+- **Worker:** `simulator` (Python asyncio process, Redis Lua lease/fence,
+  PostgreSQL row locks/transactions).
 - **Edge / runtime:** Nginx (static SPA + `/api` and `/ws` reverse proxy),
   Docker Compose.
 
@@ -50,11 +54,13 @@ backend/
     core/           settings, JWT/Argon2 security, Redis rate limiting, logging
     db/             async engine/session, Redis client
     middleware/     request ID and security headers
-    models/         SQLAlchemy models (users in Phase 1)
+    models/         SQLAlchemy models: user, match, scoring
     schemas/        Pydantic request/response models
-    services/       authentication logic
-  migrations/       Alembic revisions
-  tests/            integration-first Pytest suite
+    services/       auth, cricket_engine, scoring_service, match_queries
+    simulator/      demo rosters, outcome generator, leader lease, runner
+    workers/        simulator_worker entrypoint
+  migrations/       Alembic revisions (0001_users, 0002_cricket)
+  tests/            integration-first Pytest suite + independent reference replay
 frontend/
   src/
     app/            route table and Query client
@@ -68,8 +74,10 @@ frontend/
   nginx.conf        production edge config (SPA fallback + proxy + headers)
 scripts/
   seed_admin.py     environment-driven administrator bootstrap
-docker-compose.yml  isolated local stack
-Dockerfile.backend  backend image (Alembic upgrade on start)
+docs/
+  DATABASE_SCHEMA.md  implemented Phase 2 tables, constraints, event types, replay
+docker-compose.yml  isolated local stack (db, redis, backend, frontend, simulator)
+Dockerfile.backend  backend/simulator image (Alembic upgrade on API entrypoint)
 .env.example        environment template (copy to .env, never commit .env)
 ARCHITECTURE.md     architecture, invariants and target design
 IMPLEMENTATION_STATUS.md  phase tracker, evidence and honest limitations
@@ -83,7 +91,7 @@ projects without collisions.
 
 | Resource | Name / value |
 |---|---|
-| Containers | `krikbuzz-live-db-1`, `krikbuzz-live-redis-1`, `krikbuzz-live-backend-1`, `krikbuzz-live-frontend-1` |
+| Containers | `krikbuzz-live-db-1`, `krikbuzz-live-redis-1`, `krikbuzz-live-backend-1`, `krikbuzz-live-frontend-1`, `krikbuzz-live-simulator-1` |
 | Network | `krikbuzz-live-net` |
 | Volumes | `krikbuzz-live-pgdata`, `krikbuzz-live-redisdata` |
 | PostgreSQL host port | `55432` (configurable with `POSTGRES_PORT`) |
@@ -91,8 +99,10 @@ projects without collisions.
 | API host port | `8000` (configurable with `BACKEND_PORT`) |
 | Web host port | `5173` → container port `80` (configurable with `FRONTEND_PORT`) |
 
-Workers (`simulator`, `ai-worker`) are defined under the `workers` profile for
-later phases and are not started by default.
+The `simulator` service starts by default (not behind a profile), uses the
+backend image with a worker entrypoint, depends on healthy `db`/`redis`/
+`backend`, and is health-checked through its Redis heartbeat. `ai-worker`
+remains a `workers`-profile placeholder for a later phase.
 
 1. Create a local environment file and generate a strong secret:
 
@@ -111,21 +121,30 @@ later phases and are not started by default.
 
 3. Open:
 
-   - Web app: <http://localhost:5173>
+   - Web app: <http://localhost:5173> — shows the live `demo` match scores.
    - API health: <http://localhost:8000/api/health> → `{"status":"ok"}`
+   - Match list: <http://localhost:8000/api/matches>
+   - Ball history: <http://localhost:8000/api/matches/demo/balls?since=0>
+   - Scorecard: <http://localhost:8000/api/matches/demo/scorecard>
    - Readiness: <http://localhost:8000/api/health/ready> → database + Redis checks
    - OpenAPI docs: <http://localhost:8000/docs>
 
 The `backend` container runs `alembic upgrade head` before starting Uvicorn.
-The `frontend` container serves the built SPA through Nginx and proxies `/api`
-and `/ws` to the `backend` service on the private Compose network.
+The `simulator` container initializes the `demo` match/rosters idempotently on
+first start and persists one delivery roughly every 2.5 seconds (at least one
+per 3 seconds under normal local operation). It continues while no browser is
+connected and resumes from PostgreSQL history after restarts. The `frontend`
+container serves the built SPA through Nginx and proxies `/api` and `/ws` to the
+`backend` service on the private Compose network.
 
 Useful commands:
 
 ```powershell
+docker compose logs -f simulator
 docker compose logs -f backend frontend
-docker compose down          # stop containers, keep project volumes
-docker compose down -v       # also delete this project's volumes (destructive)
+docker compose restart simulator   # resumes history without duplicating seq
+docker compose down                # stop containers, keep project volumes
+docker compose down -v             # also delete this project's volumes (destructive)
 ```
 
 These commands only affect the `krikbuzz-live` Compose project. They never stop
@@ -153,6 +172,22 @@ uvicorn app.main:app --reload --port 8000
 The settings loader reads the repository root `.env` and `backend/.env`. Use the
 host-mapped ports (`55432` for PostgreSQL, `56379` for Redis) in your local
 `.env`, as shown in `.env.example`.
+
+### Simulator worker
+
+With PostgreSQL and Redis running and migrations applied, start the worker in a
+separate terminal (from `backend/`, with the virtualenv active and the host
+`DATABASE_URL`/`REDIS_URL` from `.env`):
+
+```powershell
+python -m app.workers.simulator_worker
+```
+
+It initializes `demo` if missing and writes a delivery roughly every
+`SIMULATOR_INTERVAL_SECONDS` (default 2.5s). Stop it with Ctrl+C; it releases
+the Redis lease gracefully. Do not run both the local worker and the Compose
+`simulator` service against the same `demo` match unless you expect them to
+contend for the lease (only one holds leadership at a time; the other waits).
 
 ### Frontend
 
@@ -185,6 +220,11 @@ Then sign in at `/login` and open `/admin` — an admin console link also appear
 in the header. A fan account visiting `/admin` is redirected after the API
 verifies the role from PostgreSQL.
 
+Administrators can also trigger persisted deliveries with
+`POST /api/matches/demo/simulate` (`Authorization: Bearer <admin token>`, JSON
+body `{"count": 1}` up to `20`). Fans receive `403`; unauthenticated callers
+receive `401`.
+
 ## Environment variables
 
 Copy `.env.example` to `.env`. Never commit `.env`; it is ignored by Git and
@@ -200,38 +240,40 @@ excluded from Docker build contexts.
 | `JWT_ISSUER` / `JWT_AUDIENCE` | `krikbuzz-live` / `krikbuzz-fans` | JWT `iss` and `aud` claims. |
 | `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | `krikbuzz` / `krikbuzz` / local dev value | Local PostgreSQL container credentials. Use real secrets outside local development. |
 | `POSTGRES_PORT` | `55432` | Host port mapped to PostgreSQL. |
-| `DATABASE_URL` | `postgresql+asyncpg://…@localhost:55432/krikbuzz` | Used by local dev and scripts. Inside Compose the backend uses `db:5432` automatically. |
+| `DATABASE_URL` | `postgresql+asyncpg://…@localhost:55432/krikbuzz` | Used by local dev and scripts. Inside Compose the backend/simulator use `db:5432` automatically. |
 | `REDIS_PORT` | `56379` | Host port mapped to Redis. |
-| `REDIS_URL` | `redis://localhost:56379/0` | Local Redis URL. Inside Compose the backend uses `redis:6379/0`. |
+| `REDIS_URL` | `redis://localhost:56379/0` | Local Redis URL. Inside Compose the backend/simulator use `redis:6379/0`. |
 | `BACKEND_PORT` / `FRONTEND_PORT` | `8000` / `5173` | Host ports exposed by Compose. |
 | `CORS_ORIGINS` | `["http://localhost:5173","http://127.0.0.1:5173"]` | JSON list of allowed browser origins. |
 | `TRUST_PROXY_HEADERS` | `false` | Trust `X-Forwarded-For` only behind a controlled proxy. |
 | `AUTH_RATE_LIMIT_ATTEMPTS` | `10` | Auth attempts allowed per client IP per rolling window. |
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Auth rate-limit window in seconds. |
+| `SIMULATOR_INTERVAL_SECONDS` | `2.5` | Delay between persisted simulator deliveries; must be `> 0` and `<= 3.0`. |
+| `SIMULATOR_LEASE_TTL_SECONDS` | `10` | Redis leader-lease TTL in seconds; must be `> 2.0`. Renewed before each delivery. |
+| `SIMULATOR_RETRY_SECONDS` | `1` | Retry/wait delay when lease acquisition fails or a delivery errors. |
 | `VITE_API_BASE_URL` | empty | Frontend API base URL. Empty means same-origin (`/api...`). |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME` | commented out | Consumed only by `scripts/seed_admin.py` in the shell where it runs. |
 
 Later-phase variables (`AI_PROVIDER`, `GEMINI_API_KEY`, `VAPID_*`, etc.) are
-documented as comments in `.env.example` and are not used by the Phase 1 code.
+documented as comments in `.env.example` and are not used by the Phase 2 code.
 
 ## API contract status
 
-Frozen paths from `AGENTS.md` — Phase 1 implements the first five rows and
-returns real data only:
+Frozen paths from `AGENTS.md` — implemented rows return real persisted data only:
 
 | Method | Path | Status |
 |---|---|---|
 | `GET` | `/api/health` | **Live** — exactly `{"status":"ok"}`. |
 | `POST` | `/api/auth/signup` | **Live** — returns bearer token + user; always creates `fan`; `409` on duplicate email. |
 | `POST` | `/api/auth/login` | **Live** — `401` on bad credentials; rate limited. |
-| `GET` | `/api/matches` | **Live** — JSON array; returns `[]` until the Phase 2 engine persists matches. |
-| `GET` | `/api/matches/:id/balls?since=<seq>` | Planned — Phase 2/3. Must return `{"balls":[...]}` ascending `seq`. |
+| `GET` | `/api/matches` | **Live** — persisted matches with teams/scores; `[]` only if no match rows exist. |
+| `GET` | `/api/matches/:id/balls?since=<seq>` | **Live** — `{"balls":[...]}` with every persisted ball `seq > since` in ascending order; no arbitrary page limit. |
+| `POST` | `/api/matches/:id/simulate` | **Live** — admin only (`401`/`403` enforced); optional `{"count": 1..20}`; persists validated deliveries. |
 | `WS` | `/ws?matchId=<id>&since=<seq>` | Planned — Phase 3. Must deliver `{"type":"ball","seq":N,...}`. |
 | `POST` | `/api/matches/:id/predictions` | Planned — Phase 4. |
 | `GET` | `/api/matches/:id/leaderboard` | Planned — Phase 4. |
 | `POST` | `/api/matches/:id/chat` | Planned — Phase 5. |
 | `POST` | `/api/matches/:id/ask` | Planned — Phase 5. |
-| `POST` | `/api/matches/:id/simulate` | Planned — Phase 2, admin only. |
 
 Backward-compatible extras live now:
 
@@ -239,6 +281,9 @@ Backward-compatible extras live now:
 - `POST /api/auth/logout` — `204`, revokes the presented token in Redis (fails closed with `503` if revocation cannot be persisted).
 - `GET /api/auth/me` — current public user profile.
 - `GET /api/admin/overview` — admin only; live user counts, environment and server time.
+- `GET /api/matches/:id` — match/cycle/innings detail (also the response `match` field of `/simulate`).
+- `GET /api/matches/:id/scorecard?cycle=N` — scorecard replayed from persisted balls (defaults to the live/latest cycle).
+- `GET /api/matches/:id/stats?cycle=N` — cycle and per-innings statistics replayed from persisted balls.
 
 Interactive documentation is available at `/docs` while the backend is running.
 
@@ -246,63 +291,94 @@ Interactive documentation is available at `/docs` while the backend is running.
 
 Start the isolated infrastructure once (`docker compose up -d db redis`); the
 backend suite creates/migrates its own `krikbuzz_test` database and uses Redis
-database 15.
+database 15 (it never reads or modifies the development `krikbuzz` data).
 
 ```powershell
 # Backend
 cd backend
 .\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\ruff.exe check app tests ..\scripts\seed_admin.py
-.\.venv\Scripts\ruff.exe format --check app tests ..\scripts\seed_admin.py
-.\.venv\Scripts\mypy.exe app --ignore-missing-imports
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m ruff format --check app tests migrations\versions\0002_cricket_scoring.py
+.\.venv\Scripts\python.exe -m mypy app
 
 # Frontend
 cd ..\frontend
 npm run typecheck
 npm run lint
-npm test
+npm test -- --run
 npm run build
 ```
 
 ### Verified results (2026-12-21)
 
-- Backend: **47 passed** integration tests against real PostgreSQL and Redis;
-  Ruff check and format clean; mypy clean across 32 source files.
-- Frontend: TypeScript build/typecheck clean; ESLint clean; **11 passed** tests
-  across 3 files (Vitest 5.1.2); production Vite build succeeds; `npm audit`
-  reports zero known vulnerabilities for the installed dependency tree.
-- Docker: backend and frontend images build; all four default services report
-  `healthy`; Nginx serves the SPA, SPA route fallback (`/login`, `/admin`),
-  `/healthz`, `/api/health` (exact JSON), `/api/matches` (`[]`), security headers
-  and immutable asset caching; browser smoke flows verified signup, persisted
-  session, sign-out, admin route protection, admin login and live admin counts.
-- Manual admin bootstrap verified with `scripts/seed_admin.py`, followed by login
-  and a real admin overview response.
+- **Backend:** **135 passed** tests against real PostgreSQL 16 and Redis 7
+  (64 deterministic scoring-engine tests, 13 persistence/API integration tests,
+  11 simulator lease/fencing/restart/full-cycle tests, plus the 47 existing
+  auth/health tests). Tests include an independent replay implementation
+  (`tests/cricket_reference.py`, no engine imports) that recomputes scorecards
+  from persisted balls and asserts exact agreement with projections and API
+  responses. Ruff check, Ruff format check on Phase 2 files, and mypy (44 source
+  files) are clean.
+- **Frontend:** unchanged Phase 1 SPA; TypeScript typecheck and ESLint clean;
+  **11 passed** tests across 3 files (Vitest 5.1.2); production Vite build
+  succeeds (125 modules). Live `/api/matches` data is served through Nginx on
+  port 5173.
+- **Docker/live stack:** rebuilt backend and simulator images; all five services
+  (`db`, `redis`, `backend`, `frontend`, `simulator`) report `healthy`.
+  Observed 30 consecutive persisted gaps at 137 balls: min 2.530s, max 2.566s,
+  mean 2.547s (≤3s). With the simulator stopped for ~6s at 167 balls, the API
+  kept serving all 167 persisted balls; after restart the worker logged fencing
+  token 3 and continued at seq 168 with contiguous history and no duplicates.
+  At an aligned 185-ball snapshot, API and DB matched: 185 ball outbox events
+  (185 distinct `ball_id`s) with lifecycle rows, 0 published (Phase 3 pending);
+  the live innings projection matched independent replay exactly. Logs contain
+  no credentials or connection URLs.
+- **Full-cycle verification:** tests complete a seeded full T20 cycle (~two
+  innings, realistic runs/boundaries/extras/wickets), roll over into cycle 2
+  while preserving older history, and verify the global `seq` continues and both
+  completed scorecards agree with independent replay.
 
 Detailed evidence, limitations and the phase roadmap are in
 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md).
 
-## Known limitations (Phase 1)
+## Known limitations (through Phase 2)
 
-- Match data, simulator, WebSockets, predictions, chat and AI are not built yet;
-  `/api/matches` intentionally returns `[]`.
-- Tokens are stored in `localStorage` to match the token-in-JSON contract. This
-  is an XSS trade-off mitigated by React escaping, strict CSP, short token
-  lifetime and logout revocation; a production hardening path is an HttpOnly
-  cookie/BFF without changing the API response contract.
+- **No realtime fan delivery yet:** outbox rows are persisted but not published;
+  no WebSocket endpoint; the frontend currently reads match data via REST polling
+  queries. Phase 3 adds the outbox publisher, Redis Pub/Sub and `/ws`.
+- **Simplified cricket model:** no free hits, DLS, Super Over, substitutions,
+  retired hurt, obstruction/timed-out or overthrows beyond explicit extras;
+  non-run-out dismissals are accepted only on legal deliveries; wide/no-ball
+  running parity follows the documented extras convention.
+- **Probabilistic demo simulator:** outcomes are realistic but fictional and
+  random; it is not a replay of a real match. Match state resumes from PostgreSQL
+  on restart, but the RNG stream is not persisted. Delivery cadence assumes a
+  healthy local stack; stopping the simulator or losing infrastructure pauses
+  writes (no backfill), and the next delivery continues at the next `seq`.
+- **No dedicated scorecard UI yet:** the existing landing page renders live
+  match cards from `/api/matches`; scorecard/stats/ball APIs exist but do not
+  have dedicated frontend screens (out of Phase 2 scope).
+- **Replay per request:** `/scorecard` and `/stats` replay all persisted balls
+  for the selected cycle on each request; adequate at T20/demo scale, not tuned
+  for very long histories or 100k-user production load yet.
+- **Admin simulate** persists 1–20 deliveries synchronously per request under
+  the same locks as the simulator; it is an operator trigger, not a high-traffic
+  path, and does not take the simulator leader lease.
+- **Token storage trade-off:** tokens live in `localStorage` to match the
+  token-in-JSON contract (mitigated by React escaping, strict CSP, short token
+  lifetime and logout revocation; an HttpOnly cookie/BFF is a future hardening
+  path).
 - No refresh-token rotation yet; an expired token requires signing in again.
-- No production deployment, TLS termination or CI pipeline is configured yet.
-  Local Compose maps HTTP port 5173; HTTPS/WSS and managed PostgreSQL/Redis are
-  Phase 8 work.
-- Browser flows were verified manually in the in-app Chromium browser; there is
-  no automated cross-browser E2E suite yet.
-- `docker compose --profile workers` is reserved for later phases; those worker
-  commands do not exist yet and are not started by default.
+- Local Compose serves HTTP only; HTTPS/WSS, managed PostgreSQL/Redis, secret
+  management and CI/E2E/browser suites are later phases (7–8).
 
 ## Documentation
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — invariants, data flow, data model, sequence
-  strategy, security model, scaling notes and trade-offs.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — invariants, data flow, implemented
+  Phase 2 engine/simulator, schema summary, security model, scaling notes and
+  trade-offs.
+- [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md) — implemented Phase 2
+  tables, constraints, indexes, outbox event types, sequence/replay strategy.
 - [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) — phase tracker, test
   evidence, known gaps and next-phase gate.
 - [`AGENTS.md`](AGENTS.md) — binding development rules.

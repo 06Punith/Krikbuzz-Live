@@ -17,6 +17,9 @@ x-backend-env: &backend-env
   TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
   AUTH_RATE_LIMIT_ATTEMPTS: ${AUTH_RATE_LIMIT_ATTEMPTS:-10}
   AUTH_RATE_LIMIT_WINDOW_SECONDS: ${AUTH_RATE_LIMIT_WINDOW_SECONDS:-60}
+  SIMULATOR_INTERVAL_SECONDS: ${SIMULATOR_INTERVAL_SECONDS:-2.5}
+  SIMULATOR_LEASE_TTL_SECONDS: ${SIMULATOR_LEASE_TTL_SECONDS:-10}
+  SIMULATOR_RETRY_SECONDS: ${SIMULATOR_RETRY_SECONDS:-1}
 
 services:
   db:
@@ -104,21 +107,34 @@ services:
     networks:
       - krikbuzz
 
-  # Phase 2: dedicated simulator process. Defined as a profile so it is not started
-  # before the simulator exists.
+  # Phase 2: dedicated autonomous demo simulator process. It uses the same
+  # image as the API but bypasses the API entrypoint and starts as a worker.
   simulator:
-    profiles: ["workers"]
     build:
       context: .
       dockerfile: Dockerfile.backend
     restart: unless-stopped
-    command: ["python", "-m", "app.workers.simulator_worker"]
+    entrypoint: ["python", "-m", "app.workers.simulator_worker"]
     environment: *backend-env
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, redis; assert redis.from_url(os.environ['REDIS_URL'], socket_timeout=2).exists('krikbuzz:simulator:heartbeat')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
     networks:
       - krikbuzz
 

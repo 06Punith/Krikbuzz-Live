@@ -1,0 +1,277 @@
+# Krikbuzz Live — Database Schema (Phase 2)
+
+Last updated: **2026-12-21**
+
+PostgreSQL 16 is the durable source of truth. SQLAlchemy 2 (async) models live in
+`backend/app/models/` and every schema change ships as a committed Alembic
+migration in `backend/migrations/versions/`.
+
+- `0001_users` — `users` (Phase 1 authentication and roles).
+- `0002_cricket` — cricket scoring tables listed below (Phase 2).
+
+Apply migrations with `alembic upgrade head` from `backend/` (the backend Docker
+entrypoint does this automatically). Tests create and migrate a separate
+`krikbuzz_test` database and truncate all tables between tests.
+
+## Entity relationships
+
+```mermaid
+erDiagram
+    matches ||--o{ match_cycles : "has cycles (older preserved)"
+    matches ||--o{ teams : "has two teams"
+    matches ||--o{ balls : "owns history"
+    matches ||--o{ outbox_events : "transactional outbox"
+    match_cycles ||--o{ innings : "two innings per cycle"
+    match_cycles ||--o{ balls : "cycle deliveries"
+    match_cycles ||--o{ outbox_events : "cycle events"
+    teams ||--o{ players : "11 players each"
+    teams ||--o{ innings : "bats/bowls"
+    innings ||--o{ balls : "delivery history"
+    players ||--o{ balls : "on-strike / non-striker / bowler / dismissed"
+    balls ||--o| outbox_events : "at most one ball event"
+```
+
+The `demo` match keeps id `demo` across every cycle; `match_cycles.cycle_number`
+increases forever and older cycles, innings and balls are never deleted.
+
+## Tables added in `0002_cricket`
+
+### `matches`
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `varchar(64)` PK | Public match id; demo is exactly `demo`. |
+| `name` | `varchar(120)` | Display name. |
+| `format` | `varchar(16)` | Default `T20`. |
+| `status` | `varchar(16)` | Default `live`; CHECK `live` / `completed`. |
+| `is_simulated` | `boolean` | Default `true`. |
+| `fencing_token` | `bigint` | Default `0`; CHECK `>= 0`; newest simulator lease token claimed in PostgreSQL. |
+| `created_at` / `updated_at` | `timestamptz` | UTC, server defaults. |
+
+`fencing_token` is a monotonic DB fence. A new simulator leader must claim a
+strictly newer token before writing; `record_delivery` rejects a write whose
+token does not equal the stored value. Equal or older tokens are rejected so a
+paused former leader cannot write after takeover or after Redis data loss.
+
+### `match_cycles`
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `uuid` PK | |
+| `match_id` | `varchar(64)` FK → `matches.id` | `ON DELETE CASCADE` |
+| `cycle_number` | `integer` | CHECK `>= 1`; unique `(match_id, cycle_number)` |
+| `status` | `varchar(16)` | Default `live`; CHECK `live` / `completed` |
+| `result_summary` | `varchar(240)` | Nullable; second-innings result / tie text |
+| `started_at` | `timestamptz` | Server default `now()` |
+| `completed_at` | `timestamptz` | Nullable |
+
+Constraints:
+
+- `uq_match_cycles_match_cycle` on `(match_id, cycle_number)`.
+- CHECK `(status = 'live' AND completed_at IS NULL) OR (status = 'completed' AND completed_at IS NOT NULL)`.
+- Partial unique index `uq_match_cycles_one_live` on `match_id` WHERE `status = 'live'` — at most one live cycle per match.
+
+When the second innings ends, the completed ball, innings completion,
+`cycle_completed` outbox row, new `cycle_number + 1` live cycle, its first
+innings and lifecycle outbox rows all commit in the same transaction. The
+delivery that ended cycle N stays in cycle N; the next delivery belongs to
+cycle N+1 with the next global `seq`. Batting order alternates by cycle parity
+(Mumbai Mavericks first in odd cycles, Chennai Chargers first in even cycles).
+
+### `teams`
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `uuid` PK | |
+| `match_id` | `varchar(64)` FK → `matches.id` | `ON DELETE CASCADE` |
+| `name` | `varchar(100)` | e.g. `Mumbai Mavericks` |
+| `short_name` | `varchar(8)` | e.g. `MUM`, `CHE` |
+| `display_order` | `smallint` | Default `0`; CHECK `>= 0` |
+| `created_at` | `timestamptz` | Server default `now()` |
+
+Unique constraints: `(match_id, short_name)` (`uq_teams_match_short_name`) and
+`(match_id, display_order)` (`uq_teams_match_display_order`).
+
+### `players`
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `uuid` PK | |
+| `team_id` | `uuid` FK → `teams.id` | `ON DELETE CASCADE` |
+| `name` | `varchar(100)` | Unique per team |
+| `role` | `varchar(20)` | CHECK `batter`, `bowler`, `all_rounder`, `wicketkeeper` |
+| `batting_order` | `smallint` | CHECK `1..11`; unique per team |
+| `bowling_order` | `smallint` | Nullable; CHECK `1..10`; `NULL` means not a bowling option |
+
+Unique constraints: `(team_id, batting_order)` and `(team_id, name)`. The demo
+roster seeds 2 teams × 11 players, with six bowling options per side. Bowlers
+are limited to four overs (24 legal balls) per innings and cannot bowl
+consecutive overs.
+
+### `innings`
+
+One row per innings. It stores both the live score **projection** and the
+current striker/non-striker/bowler state. Every displayed value is
+independently reproducible by replaying `balls` (verified by tests and by the
+scorecard endpoints, which always replay persisted deliveries).
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `uuid` PK | |
+| `cycle_id` | `uuid` FK → `match_cycles.id` | `ON DELETE CASCADE`; indexed |
+| `innings_number` | `smallint` | CHECK `1` or `2`; unique `(cycle_id, innings_number)` |
+| `batting_team_id` / `bowling_team_id` | `uuid` FK → `teams.id` | |
+| `status` | `varchar(16)` | Default `in_progress`; CHECK `in_progress` / `completed` |
+| `target` | `integer` | Nullable; CHECK `>= 1`; only for the chase |
+| `total_runs` | `integer` | Default `0`; CHECK `>= 0` |
+| `wickets` | `smallint` | Default `0`; CHECK `0..10` |
+| `legal_balls` | `integer` | Default `0`; CHECK `0..120` |
+| `extras_wides`, `extras_no_balls`, `extras_byes`, `extras_leg_byes` | `integer` | Default `0`; CHECK all `>= 0` |
+| `current_striker_id`, `non_striker_id`, `current_bowler_id` | `uuid` FK → `players.id` | Nullable; state after the last persisted delivery |
+| `next_batting_order` | `smallint` | Default `3`; CHECK `3..12`; next eligible batting position |
+| `result_summary` | `varchar(240)` | Nullable; first-innings score line or chase result |
+| `started_at` | `timestamptz` | Server default `now()` |
+| `completed_at` | `timestamptz` | Nullable |
+| `updated_at` | `timestamptz` | Server default `now()`, updated by SQLAlchemy |
+
+Constraints and indexes:
+
+- `uq_innings_cycle_number` on `(cycle_id, innings_number)`.
+- CHECK status/completion timestamp consistency.
+- CHECK ranges on runs, wickets, legal balls, extras, target, next batting order.
+- `ix_innings_cycle_id` on `cycle_id`.
+- Partial unique index `uq_innings_one_live_per_cycle` on `cycle_id` WHERE
+  `status = 'in_progress'` — at most one live innings per cycle.
+
+`needs_new_bowler` is intentionally not stored: it is derived from whether the
+next delivery in the live over is delivery 1. This correctly handles illegal
+deliveries at the start of an over (the over has not advanced, so the current
+bowler continues).
+
+### `balls`
+
+Every persisted delivery. This table is the raw record from which scorecards
+and statistics are rebuilt.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `uuid` PK | |
+| `match_id` | `varchar(64)` FK → `matches.id` | `ON DELETE CASCADE` |
+| `cycle_id` | `uuid` FK → `match_cycles.id` | `ON DELETE CASCADE`; indexed |
+| `innings_id` | `uuid` FK → `innings.id` | `ON DELETE CASCADE` |
+| `innings_number` | `smallint` | CHECK `1` or `2` |
+| `seq` | `bigint` | `GENERATED BY DEFAULT AS IDENTITY`; global, never-reset sequence |
+| `over_number` | `smallint` | CHECK `1..20` |
+| `delivery_in_over` | `smallint` | CHECK `>= 1` (counts legal and illegal deliveries) |
+| `legal_ball_in_over` | `smallint` | Nullable; CHECK `1..6` when `is_legal`, `NULL` otherwise |
+| `batter_id`, `non_striker_id`, `bowler_id` | `uuid` FK → `players.id` | On-strike batter, non-striker, bowler at delivery time |
+| `batter_runs` | `smallint` | CHECK `0, 1, 2, 3, 4, 6` |
+| `extra_runs` | `smallint` | CHECK `>= 0` |
+| `total_runs` | `smallint` | CHECK `total_runs = batter_runs + extra_runs` |
+| `extra_type` | `varchar(16)` | Nullable; CHECK `wide`, `no_ball`, `bye`, `leg_bye` |
+| `delivery_type` | `varchar(16)` | CHECK `dot`, `runs`, `four`, `six`, `wide`, `no_ball`, `bye`, `leg_bye`, `wicket` |
+| `is_legal` | `boolean` | Wides and no-balls are illegal; byes/leg-byes are legal |
+| `is_wicket` | `boolean` | Default `false` |
+| `wicket_type` | `varchar(16)` | Nullable; CHECK `bowled`, `caught`, `lbw`, `run_out`, `stumped`, `hit_wicket` |
+| `dismissed_batter_id` | `uuid` FK → `players.id` | Nullable |
+| `created_at` | `timestamptz` | Server default `now()` |
+
+Consistency constraints:
+
+- Extras: `(extra_type IS NULL AND extra_runs = 0) OR (extra_type IS NOT NULL AND extra_runs >= 1)`.
+- Legality matches extra: `wide`/`no_ball` imply `is_legal = false`; `NULL`, `bye` and `leg_bye` imply `is_legal = true`.
+- A wide cannot also carry batter runs.
+- Legal ball positions: `(is_legal = true AND legal_ball_in_over BETWEEN 1 AND 6) OR (is_legal = false AND legal_ball_in_over IS NULL)`.
+- Wicket fields: `(is_wicket = true AND wicket_type IS NOT NULL AND dismissed_batter_id IS NOT NULL) OR (is_wicket = false AND wicket_type IS NULL AND dismissed_batter_id IS NULL)`.
+
+Uniqueness and indexes:
+
+- `uq_balls_match_seq` on `(match_id, seq)`.
+- `uq_balls_innings_over_delivery` on `(innings_id, over_number, delivery_in_over)`.
+- `uq_balls_innings_over_legal_position` — partial unique index on `(innings_id, over_number, legal_ball_in_over)` WHERE `is_legal`.
+- `ix_balls_innings_seq` on `(innings_id, seq)`; `ix_balls_cycle_id` on `(cycle_id)`.
+
+Sequence strategy:
+
+- `balls.seq` is a PostgreSQL identity sequence value, globally monotonic and
+  never reset between cycles or matches. It is allocated inside the same
+  transaction that inserts the ball, updates projections and inserts outbox
+  rows.
+- Clients treat `since` as a cursor (`seq > since`). Because PostgreSQL
+  sequences are non-transactional, a rolled-back transaction that already
+  allocated a value can leave a gap; consumers must not assume `seq` is
+  gapless or use `last_seq - since` as a delivery count.
+- The `demo` match keeps its id; cycles increment and history continues with
+  higher `seq` values.
+
+### `outbox_events`
+
+Transactional outbox written in the same transaction as every state change.
+Phase 2 persists and verifies these rows; Phase 3 will publish unpublished rows
+to Redis Pub/Sub in `seq` order (`published_at` stays `NULL` until then).
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `bigint` | Identity primary key |
+| `match_id` | `varchar(64)` FK → `matches.id` | `ON DELETE CASCADE`; indexed `ix_outbox_events_match_id` |
+| `cycle_id` | `uuid` FK → `match_cycles.id` | `ON DELETE CASCADE` |
+| `ball_id` | `uuid` FK → `balls.id` | Nullable; `ON DELETE CASCADE`; unique `uq_outbox_events_ball_id` |
+| `seq` | `bigint` | Nullable; matches `balls.seq` for delivery/innings-completion events |
+| `event_type` | `varchar(32)` | CHECK the six event types below |
+| `payload` | `jsonb` | Event payload |
+| `created_at` | `timestamptz` | Server default `now()` |
+| `published_at` | `timestamptz` | Nullable; unset until Phase 3 publisher marks delivery |
+
+Indexes: `ix_outbox_events_match_seq` on `(match_id, seq)` and partial
+`ix_outbox_events_unpublished` on `(id)` WHERE `published_at IS NULL`.
+
+Event types:
+
+| `event_type` | `ball_id` | `seq` | Written when |
+|---|---|---|---|
+| `match_started` | `NULL` | `NULL` | Demo match first created |
+| `cycle_started` | `NULL` | `NULL` | Each new cycle (including the rollover cycle) |
+| `innings_started` | `NULL` | `NULL` | Each new innings (first and second) |
+| `ball` | Ball id | Ball `seq` | Every persisted delivery (unique per ball) |
+| `innings_completed` | `NULL` | Completing ball `seq` | An innings ends (10 wickets, 20 overs or target reached) |
+| `cycle_completed` | `NULL` | `NULL` | Second innings ends and the cycle is finalized |
+
+Ball events include `type: "ball"`, `match_id`, cycle/innings ids and numbers,
+`seq`, over/delivery positions, player ids, run/extra/wicket fields and the
+post-ball score projection. Lifecycle payloads carry cycle/innings/result
+details. The unique `ball_id` constraint prevents duplicate ball events; the
+new-ball insert, projection update, outbox rows and any next-innings/next-cycle
+rows are committed atomically.
+
+## Table from Phase 1
+
+`users` — `id` uuid PK, unique lowercase `email varchar(320)`, `name`,
+`password_hash` (Argon2id), `role` CHECK `fan`/`admin`, `is_active`, UTC
+timestamps. Authorization reloads this row on every authenticated request.
+
+## Planned tables (later phases, not yet created)
+
+`predictions`, `prediction_scores`, `chat_messages`, `ai_jobs`, `ai_commentary`,
+`innings_summaries`, `push_subscriptions`.
+
+Planned invariants (not yet implemented):
+
+- One prediction per `(user_id, match_id, cycle, innings, over_number)`.
+- One scoring row per prediction (`prediction_id` unique), exactly-once
+  settlement when an over completes.
+- One commentary row per ball (`ball_id` unique); one innings summary per innings.
+- Server-side authorization and moderation state in PostgreSQL.
+
+## Replay and verification
+
+`backend/app/services/cricket_engine.py` provides the pure scoring rules and
+`replay_innings`, which rebuilds batting/bowling figures, extras, fall of
+wickets, current-over deliveries, strike/bowler state and completion from raw
+`balls` rows plus the two team rosters. `GET /api/matches/:id/scorecard` and
+`GET /api/matches/:id/stats` use that replay rather than trusting projections.
+
+Integration tests independently replay persisted rows with
+`backend/tests/cricket_reference.py` (no application engine imports) and assert
+exact agreement with persisted `innings` projections, API scorecards and API
+stats, including extras, wickets, run-outs, maidens, economy-rate figures and
+fall of wickets.

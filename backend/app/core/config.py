@@ -55,6 +55,11 @@ class Settings(BaseSettings):
     auth_rate_limit_attempts: int = Field(default=10, ge=1, le=1000)
     auth_rate_limit_window_seconds: int = Field(default=60, ge=1, le=86400)
 
+    # The simulator must persist a delivery at least every 3 seconds.
+    simulator_interval_seconds: float = Field(default=2.5, gt=0, le=3.0)
+    simulator_lease_ttl_seconds: float = Field(default=10.0, gt=2.0, le=60.0)
+    simulator_retry_seconds: float = Field(default=1.0, gt=0, le=30.0)
+
     def validate_runtime(self) -> None:
         """Fail fast on unsafe runtime configuration.
 
