@@ -60,6 +60,21 @@ class Settings(BaseSettings):
     simulator_lease_ttl_seconds: float = Field(default=10.0, gt=2.0, le=60.0)
     simulator_retry_seconds: float = Field(default=1.0, gt=0, le=30.0)
 
+    # Transactional outbox publisher (Phase 3) and WebSocket fan-out.
+    outbox_poll_interval_seconds: float = Field(default=0.1, gt=0, le=5.0)
+    outbox_batch_size: int = Field(default=200, ge=1, le=1000)
+    outbox_retry_seconds: float = Field(default=1.0, gt=0, le=30.0)
+    # Maximum live events buffered per WebSocket during replay/backpressure.
+    websocket_buffer_limit: int = Field(default=1000, ge=1, le=10000)
+    # Redis Pub/Sub channels are global per Redis server, so allow a prefix to
+    # isolate environments that share Redis (e.g. tests use a separate prefix).
+    realtime_channel_prefix: str = Field(
+        default="krikbuzz:match",
+        min_length=1,
+        max_length=80,
+        pattern=r"^[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*$",
+    )
+
     def validate_runtime(self) -> None:
         """Fail fast on unsafe runtime configuration.
 

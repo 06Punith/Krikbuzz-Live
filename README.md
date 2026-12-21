@@ -2,18 +2,19 @@
 
 A live T20 cricket match centre built for **India AI Open Round 2 — Full Stack Developer (Build)**.
 
-> **Current status: Phases 0, 1 and 2 complete.** Accounts, server-side roles,
-> the isolated Docker stack, the T20 cricket scoring engine, persisted match/ball
-> history APIs and the autonomous `demo` simulator are live against real FastAPI,
-> PostgreSQL and Redis services. The realtime outbox/WebSocket delivery,
-> predictions, moderated chat and grounded AI arrive in later phases and require
-> explicit developer approval before work starts. See
+> **Current status: Phases 0, 1, 2 and 3 complete.** Accounts, server-side
+> roles, the isolated Docker stack, the T20 cricket scoring engine, persisted
+> match/ball history APIs, the autonomous `demo` simulator, the transactional
+> outbox publisher worker, Redis Pub/Sub per-match fan-out and the `/ws`
+> WebSocket live feed are live against real FastAPI, PostgreSQL and Redis
+> services. Predictions, moderated chat and grounded AI arrive in later phases
+> and require explicit developer approval before work starts. See
 > [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) for the phase-by-phase
 > source of truth.
 
 ## What works today
 
-| Area | Delivery through Phase 2 |
+| Area | Delivery through Phase 3 |
 |---|---|
 | API | `GET /api/health` returns exactly `{"status":"ok"}`. Readiness at `/api/health/ready` probes PostgreSQL and Redis. |
 | Accounts | Signup, login, `GET /api/auth/me` and logout with JWT (`HS256`) and Argon2id password hashing. |
@@ -22,16 +23,19 @@ A live T20 cricket match centre built for **India AI Open Round 2 — Full Stack
 | Autonomous simulator | Dedicated `simulator` worker persists deliveries for match id `demo` every ~2.5s (≤3s) using two 11-player fictional teams, independent of browser connections. Redis leader lease + fence with a PostgreSQL fencing token guarantees a single writer; restarts resume from persisted state and keep the global `seq` increasing. |
 | Read APIs | `GET /api/matches` lists persisted matches with team scores; `GET /api/matches/:id`; `GET /api/matches/:id/balls?since=N` returns every persisted ball after `since` in ascending `seq` (no page limit); `GET /api/matches/:id/scorecard` and `/stats` replay persisted balls. Admin-only `POST /api/matches/:id/simulate` persists 1–20 deliveries. |
 | Persistence | PostgreSQL source of truth with Alembic migration `0002_cricket` (`matches`, `match_cycles`, `teams`, `players`, `innings`, `balls`, transactional `outbox_events`). Schema reference: [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md). |
+| Realtime | Dedicated `outbox` worker drains unpublished outbox rows per match in insertion order (transaction advisory lock + `FOR UPDATE` batches), publishes JSON to Redis Pub/Sub, marks `published_at` atomically after publish (at-least-once) and heartbeats `krikbuzz:outbox:heartbeat`. `WS /ws?matchId=<id>&since=<seq>` confirms the live channel, replays persisted ball events after `since`, drains buffered live events skipping `seq <= lastSeq`, validates optional JWT/revocation/DB-active-user tokens, and closes with explicit codes (`4400`, `4401`, `4404`, `1013`, `1011`). Nginx proxies `/ws` with Upgrade headers. |
 | Admin | Environment-driven `scripts/seed_admin.py`, admin-only `GET /api/admin/overview` with live account totals and admin-only match simulation. |
 | Frontend | Responsive dark broadcast theme with landing page bound to real `/api/matches` (match cards now receive live simulated scores), login/signup forms, session persistence, route guards and protected admin console. |
-| Docker | Isolated Compose project named `krikbuzz-live` with five default services (`db`, `redis`, `backend`, `frontend`, `simulator`), dedicated network, volumes and host ports. |
+| Docker | Isolated Compose project named `krikbuzz-live` with six default services (`db`, `redis`, `backend`, `frontend`, `simulator`, `outbox`), dedicated network, volumes and host ports. |
 
 `GET /api/matches` returns `[]` only when the database has no persisted matches
 (for example a fresh database queried without the simulator). The default Docker
 stack starts the simulator automatically, which idempotently initializes `demo`,
 so the landing page shows real persisted scores — never fabricated data.
-Outbox rows are written with every state change but are not yet published; the
-WebSocket endpoint, predictions, leaderboard, chat and AI are not built yet.
+Outbox rows are published to Redis by the `outbox` worker and streamed over
+`/ws`; the existing frontend SPA still reads matches via REST (live WebSocket UI
+consumption comes with later feature phases), and predictions, leaderboard, chat
+and AI are not built yet.
 
 ## Stack
 
@@ -40,8 +44,9 @@ WebSocket endpoint, predictions, leaderboard, chat and AI are not built yet.
   Inter fonts, Vitest + Testing Library.
 - **Backend:** FastAPI, Pydantic v2, SQLAlchemy 2 (async), Alembic, PostgreSQL 16,
   Redis 7, asyncpg, redis-py, PyJWT, pwdlib/Argon2id, Pytest, Ruff, mypy.
-- **Worker:** `simulator` (Python asyncio process, Redis Lua lease/fence,
-  PostgreSQL row locks/transactions).
+- **Workers:** `simulator` (Python asyncio process, Redis Lua lease/fence,
+  PostgreSQL row locks/transactions) and `outbox` (PostgreSQL advisory-locked
+  ordered batches → Redis Pub/Sub).
 - **Edge / runtime:** Nginx (static SPA + `/api` and `/ws` reverse proxy),
   Docker Compose.
 
@@ -58,7 +63,8 @@ backend/
     schemas/        Pydantic request/response models
     services/       auth, cricket_engine, scoring_service, match_queries
     simulator/      demo rosters, outcome generator, leader lease, runner
-    workers/        simulator_worker entrypoint
+    realtime/       channels, outbox_publisher, Redis fan-out hub, /ws handler
+    workers/        simulator_worker and outbox_worker entrypoints
   migrations/       Alembic revisions (0001_users, 0002_cricket)
   tests/            integration-first Pytest suite + independent reference replay
 frontend/
@@ -76,8 +82,8 @@ scripts/
   seed_admin.py     environment-driven administrator bootstrap
 docs/
   DATABASE_SCHEMA.md  implemented Phase 2 tables, constraints, event types, replay
-docker-compose.yml  isolated local stack (db, redis, backend, frontend, simulator)
-Dockerfile.backend  backend/simulator image (Alembic upgrade on API entrypoint)
+docker-compose.yml  isolated local stack (db, redis, backend, frontend, simulator, outbox)
+Dockerfile.backend  backend/simulator/outbox image (Alembic upgrade on API entrypoint)
 .env.example        environment template (copy to .env, never commit .env)
 ARCHITECTURE.md     architecture, invariants and target design
 IMPLEMENTATION_STATUS.md  phase tracker, evidence and honest limitations
@@ -91,7 +97,7 @@ projects without collisions.
 
 | Resource | Name / value |
 |---|---|
-| Containers | `krikbuzz-live-db-1`, `krikbuzz-live-redis-1`, `krikbuzz-live-backend-1`, `krikbuzz-live-frontend-1`, `krikbuzz-live-simulator-1` |
+| Containers | `krikbuzz-live-db-1`, `krikbuzz-live-redis-1`, `krikbuzz-live-backend-1`, `krikbuzz-live-frontend-1`, `krikbuzz-live-simulator-1`, `krikbuzz-live-outbox-1` |
 | Network | `krikbuzz-live-net` |
 | Volumes | `krikbuzz-live-pgdata`, `krikbuzz-live-redisdata` |
 | PostgreSQL host port | `55432` (configurable with `POSTGRES_PORT`) |
@@ -99,10 +105,10 @@ projects without collisions.
 | API host port | `8000` (configurable with `BACKEND_PORT`) |
 | Web host port | `5173` → container port `80` (configurable with `FRONTEND_PORT`) |
 
-The `simulator` service starts by default (not behind a profile), uses the
-backend image with a worker entrypoint, depends on healthy `db`/`redis`/
-`backend`, and is health-checked through its Redis heartbeat. `ai-worker`
-remains a `workers`-profile placeholder for a later phase.
+The `simulator` and `outbox` services start by default (not behind a profile),
+use the backend image with worker entrypoints, depend on healthy
+`db`/`redis`/`backend`, and are health-checked through their Redis heartbeat
+keys. `ai-worker` remains a `workers`-profile placeholder for a later phase.
 
 1. Create a local environment file and generate a strong secret:
 
@@ -126,6 +132,7 @@ remains a `workers`-profile placeholder for a later phase.
    - Match list: <http://localhost:8000/api/matches>
    - Ball history: <http://localhost:8000/api/matches/demo/balls?since=0>
    - Scorecard: <http://localhost:8000/api/matches/demo/scorecard>
+   - Live WebSocket (through Nginx): `ws://localhost:5173/ws?matchId=demo&since=0`
    - Readiness: <http://localhost:8000/api/health/ready> → database + Redis checks
    - OpenAPI docs: <http://localhost:8000/docs>
 
@@ -133,7 +140,10 @@ The `backend` container runs `alembic upgrade head` before starting Uvicorn.
 The `simulator` container initializes the `demo` match/rosters idempotently on
 first start and persists one delivery roughly every 2.5 seconds (at least one
 per 3 seconds under normal local operation). It continues while no browser is
-connected and resumes from PostgreSQL history after restarts. The `frontend`
+connected and resumes from PostgreSQL history after restarts. The `outbox`
+container publishes persisted outbox rows to each match's Redis Pub/Sub channel
+in insertion order (per-match advisory lock + `FOR UPDATE` batch), marks
+`published_at`, and heartbeats `krikbuzz:outbox:heartbeat`. The `frontend`
 container serves the built SPA through Nginx and proxies `/api` and `/ws` to the
 `backend` service on the private Compose network.
 
@@ -141,6 +151,7 @@ Useful commands:
 
 ```powershell
 docker compose logs -f simulator
+docker compose logs -f outbox
 docker compose logs -f backend frontend
 docker compose restart simulator   # resumes history without duplicating seq
 docker compose down                # stop containers, keep project volumes
@@ -188,6 +199,19 @@ It initializes `demo` if missing and writes a delivery roughly every
 the Redis lease gracefully. Do not run both the local worker and the Compose
 `simulator` service against the same `demo` match unless you expect them to
 contend for the lease (only one holds leadership at a time; the other waits).
+
+### Outbox publisher worker
+
+With PostgreSQL and Redis running, start the publisher in a separate terminal
+(from `backend/`, virtualenv active, host `DATABASE_URL`/`REDIS_URL` in `.env`):
+
+```powershell
+python -m app.workers.outbox_worker
+```
+
+It drains unpublished outbox rows in per-match ordered batches and marks them
+published. Multiple publisher processes are safe (per-match advisory lock), but
+normally run only one (the Compose `outbox` service or a local one).
 
 ### Frontend
 
@@ -251,11 +275,16 @@ excluded from Docker build contexts.
 | `SIMULATOR_INTERVAL_SECONDS` | `2.5` | Delay between persisted simulator deliveries; must be `> 0` and `<= 3.0`. |
 | `SIMULATOR_LEASE_TTL_SECONDS` | `10` | Redis leader-lease TTL in seconds; must be `> 2.0`. Renewed before each delivery. |
 | `SIMULATOR_RETRY_SECONDS` | `1` | Retry/wait delay when lease acquisition fails or a delivery errors. |
+| `OUTBOX_POLL_INTERVAL_SECONDS` | `0.1` | Publisher idle poll delay; `0 < x <= 5.0`. |
+| `OUTBOX_BATCH_SIZE` | `200` | Max unpublished outbox rows published per match transaction (`1..1000`). |
+| `OUTBOX_RETRY_SECONDS` | `1` | Publisher retry delay after a failed batch (`0 < x <= 30`). |
+| `WEBSOCKET_BUFFER_LIMIT` | `1000` | Max live events buffered per WebSocket connection during replay/backpressure (`1..10000`); overflow closes the socket with `1013`. |
+| `REALTIME_CHANNEL_PREFIX` | `krikbuzz:match` | Redis Pub/Sub channel prefix (`{prefix}:{matchId}:events`). Change when environments share one Redis server; Pub/Sub is not isolated by Redis DB number. |
 | `VITE_API_BASE_URL` | empty | Frontend API base URL. Empty means same-origin (`/api...`). |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME` | commented out | Consumed only by `scripts/seed_admin.py` in the shell where it runs. |
 
 Later-phase variables (`AI_PROVIDER`, `GEMINI_API_KEY`, `VAPID_*`, etc.) are
-documented as comments in `.env.example` and are not used by the Phase 2 code.
+documented as comments in `.env.example` and are not used by the Phase 3 code.
 
 ## API contract status
 
@@ -269,7 +298,7 @@ Frozen paths from `AGENTS.md` — implemented rows return real persisted data on
 | `GET` | `/api/matches` | **Live** — persisted matches with teams/scores; `[]` only if no match rows exist. |
 | `GET` | `/api/matches/:id/balls?since=<seq>` | **Live** — `{"balls":[...]}` with every persisted ball `seq > since` in ascending order; no arbitrary page limit. |
 | `POST` | `/api/matches/:id/simulate` | **Live** — admin only (`401`/`403` enforced); optional `{"count": 1..20}`; persists validated deliveries. |
-| `WS` | `/ws?matchId=<id>&since=<seq>` | Planned — Phase 3. Must deliver `{"type":"ball","seq":N,...}`. |
+| `WS` | `/ws?matchId=<id>&since=<seq>` | **Live** — delivers stored `{"type":"ball","seq":N,...}` events; confirms live channel, replays persisted balls after `since`, drains live buffer skipping `seq <= lastSeq`. Optional JWT via `Authorization: Bearer` or `token` query. Close codes: `4400` bad params, `4401` invalid/revoked token, `4404` unknown match, `1013` overflow/retry later, `1011` infrastructure error. |
 | `POST` | `/api/matches/:id/predictions` | Planned — Phase 4. |
 | `GET` | `/api/matches/:id/leaderboard` | Planned — Phase 4. |
 | `POST` | `/api/matches/:id/chat` | Planned — Phase 5. |
@@ -309,30 +338,35 @@ npm test -- --run
 npm run build
 ```
 
-### Verified results (2026-12-21)
+### Verified results (2026-12-21, through Phase 3)
 
-- **Backend:** **135 passed** tests against real PostgreSQL 16 and Redis 7
+- **Backend:** **151 passed** tests against real PostgreSQL 16 and Redis 7
   (64 deterministic scoring-engine tests, 13 persistence/API integration tests,
-  11 simulator lease/fencing/restart/full-cycle tests, plus the 47 existing
-  auth/health tests). Tests include an independent replay implementation
-  (`tests/cricket_reference.py`, no engine imports) that recomputes scorecards
-  from persisted balls and asserts exact agreement with projections and API
-  responses. Ruff check, Ruff format check on Phase 2 files, and mypy (44 source
-  files) are clean.
+  11 simulator lease/fencing/restart/full-cycle tests, 16 Phase 3 outbox/WebSocket
+  integration tests and the 47 existing auth/health tests). Tests include an
+  independent replay implementation (`tests/cricket_reference.py`, no engine
+  imports) that recomputes scorecards from persisted balls and asserts exact
+  agreement with projections and API responses. Phase 3 tests cover ordered
+  atomic outbox batches, failure rollback/at-least-once retry, concurrent
+  publishers, heartbeat/shutdown, real Uvicorn WebSocket replay/live delivery,
+  replay-vs-live race (80 persisted + 20 concurrent deliveries contiguous),
+  duplicate/malformed suppression, token validation/revocation, overflow close
+  codes, shared hub fan-out and two-hub delivery. Ruff check, Ruff format check
+  on Phase 2/3 files, and mypy (50 source files) are clean.
 - **Frontend:** unchanged Phase 1 SPA; TypeScript typecheck and ESLint clean;
   **11 passed** tests across 3 files (Vitest 5.1.2); production Vite build
   succeeds (125 modules). Live `/api/matches` data is served through Nginx on
   port 5173.
-- **Docker/live stack:** rebuilt backend and simulator images; all five services
-  (`db`, `redis`, `backend`, `frontend`, `simulator`) report `healthy`.
-  Observed 30 consecutive persisted gaps at 137 balls: min 2.530s, max 2.566s,
-  mean 2.547s (≤3s). With the simulator stopped for ~6s at 167 balls, the API
-  kept serving all 167 persisted balls; after restart the worker logged fencing
-  token 3 and continued at seq 168 with contiguous history and no duplicates.
-  At an aligned 185-ball snapshot, API and DB matched: 185 ball outbox events
-  (185 distinct `ball_id`s) with lifecycle rows, 0 published (Phase 3 pending);
-  the live innings projection matched independent replay exactly. Logs contain
-  no credentials or connection URLs.
+- **Docker/live stack:** rebuilt backend/simulator/outbox images; all six
+  services (`db`, `redis`, `backend`, `frontend`, `simulator`, `outbox`) report
+  `healthy`. The outbox worker immediately drained the persisted backlog in
+  200-event batches (1,349 events during startup logs) and kept up with live
+  balls; a DB snapshot showed 1,355/1,355 rows published (1,320 balls), and a
+  later snapshot 1,385/1,385 (1,346 balls), with 0 published-before-unpublished
+  inversions. Through Nginx (`ws://localhost:5173/ws?matchId=demo&since=…`),
+  replay returned exact stored outbox ball payloads in seq order and live
+  simulator balls followed contiguously; a fresh `since=0` connection replayed
+  from seq 1. Logs contain no credentials or connection URLs.
 - **Full-cycle verification:** tests complete a seeded full T20 cycle (~two
   innings, realistic runs/boundaries/extras/wickets), roll over into cycle 2
   while preserving older history, and verify the global `seq` continues and both
@@ -341,11 +375,16 @@ npm run build
 Detailed evidence, limitations and the phase roadmap are in
 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md).
 
-## Known limitations (through Phase 2)
+## Known limitations (through Phase 3)
 
-- **No realtime fan delivery yet:** outbox rows are persisted but not published;
-  no WebSocket endpoint; the frontend currently reads match data via REST polling
-  queries. Phase 3 adds the outbox publisher, Redis Pub/Sub and `/ws`.
+- **Realtime semantics:** outbox publishing is at-least-once (a crash between
+  Redis publish and DB commit may republish a batch); server and clients
+  de-duplicate ball events by `seq`, so duplicates are expected and harmless.
+  Lifecycle events carry no `seq` and are live-only (not replayed after
+  reconnect). If Redis Pub/Sub fails, open sockets close (`1011`) and clients
+  reconnect with `since`; there is no automatic server-side resume. There is no
+  WebSocket connection rate limit or load/chaos test yet, and the existing
+  frontend SPA still consumes REST rather than `/ws`.
 - **Simplified cricket model:** no free hits, DLS, Super Over, substitutions,
   retired hurt, obstruction/timed-out or overthrows beyond explicit extras;
   non-run-out dismissals are accepted only on legal deliveries; wide/no-ball
@@ -356,11 +395,12 @@ Detailed evidence, limitations and the phase roadmap are in
   healthy local stack; stopping the simulator or losing infrastructure pauses
   writes (no backfill), and the next delivery continues at the next `seq`.
 - **No dedicated scorecard UI yet:** the existing landing page renders live
-  match cards from `/api/matches`; scorecard/stats/ball APIs exist but do not
-  have dedicated frontend screens (out of Phase 2 scope).
+  match cards from `/api/matches`; scorecard/stats/ball APIs and `/ws` exist but
+  do not have dedicated frontend screens (out of Phase 2/3 scope).
 - **Replay per request:** `/scorecard` and `/stats` replay all persisted balls
   for the selected cycle on each request; adequate at T20/demo scale, not tuned
-  for very long histories or 100k-user production load yet.
+  for very long histories or 100k-user production load yet. WebSocket replay
+  similarly loads all `seq > since` ball rows with no page limit.
 - **Admin simulate** persists 1–20 deliveries synchronously per request under
   the same locks as the simulator; it is an operator trigger, not a high-traffic
   path, and does not take the simulator leader lease.
@@ -375,10 +415,11 @@ Detailed evidence, limitations and the phase roadmap are in
 ## Documentation
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — invariants, data flow, implemented
-  Phase 2 engine/simulator, schema summary, security model, scaling notes and
-  trade-offs.
+  engine/simulator/outbox/WebSocket design, schema summary, security model,
+  scaling notes and trade-offs.
 - [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md) — implemented Phase 2
-  tables, constraints, indexes, outbox event types, sequence/replay strategy.
+  tables, constraints, indexes, outbox event types and publication, sequence/
+  replay strategy.
 - [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) — phase tracker, test
   evidence, known gaps and next-phase gate.
 - [`AGENTS.md`](AGENTS.md) — binding development rules.

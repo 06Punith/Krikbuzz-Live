@@ -1,8 +1,9 @@
 # Krikbuzz Live — Architecture
 
-> Status: **Phases 0–2 complete** (Phase 3 and later await explicit developer
-> approval). The scoring engine, PostgreSQL cricket model, read APIs and
-> autonomous `demo` simulator are implemented and verified. Sections marked
+> Status: **Phases 0–3 complete** (Phase 4 and later await explicit developer
+> approval). Accounts, cricket scoring engine, PostgreSQL model, read APIs,
+> autonomous `demo` simulator, transactional outbox publisher, Redis Pub/Sub
+> fan-out and `/ws` WebSocket feed are implemented and verified. Sections marked
 > _(planned)_ describe design for later phases and are not claimed as built.
 > See `IMPLEMENTATION_STATUS.md` for evidence and phase gates, and
 > [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md) for the implemented
@@ -73,18 +74,23 @@ flowchart LR
 ```
 
 Implemented today: REST API, auth, PostgreSQL cricket scoring model, autonomous
-simulator worker, React SPA and Nginx edge. WebSocket hub, outbox publisher and
-AI worker are Phase 3/5 targets; their boxes remain on the target diagram.
+simulator worker, transactional outbox publisher worker, Redis Pub/Sub
+per-match fan-out, `/ws` WebSocket hub (PostgreSQL replay + live), React SPA and
+Nginx edge. The AI worker and grounded AI endpoints are Phase 5 targets; their
+boxes remain on the target diagram.
 
 ### Request/data paths
 
-- **Write path (Phase 2):** simulator worker → PostgreSQL transaction (ball +
-  projections + outbox rows + next innings/cycle) → commit. Phase 3 adds:
-  outbox publisher → Redis channel → every API instance → WebSockets.
-- **Read path (Phase 2):** SPA → REST for match list/detail, full persisted ball
-  history and replayed scorecards/stats. Phase 3 adds WebSocket live deltas.
-- **Reconnect path (planned, Phase 3):** WebSocket subscribe → buffer → REST
-  replay after `since` → drain → de-duplicate → live.
+- **Write path (implemented):** simulator worker → PostgreSQL transaction (ball
+  + projections + outbox rows + next innings/cycle) → commit. Outbox publisher →
+  PostgreSQL unpublished rows (per-match ordered/locked) → Redis Pub/Sub
+  channel → every API process hub → local WebSocket clients.
+- **Read path (implemented):** SPA → REST for match list/detail, full persisted
+  ball history and replayed scorecards/stats; clients reconnect to `/ws` for
+  live deltas and replay persisted balls after `since`.
+- **Reconnect path (implemented):** `/ws` subscribe + confirm → buffer live
+  events → replay persisted ball outbox payloads with `seq > since` → drain
+  buffer skipping `seq <= lastSeq` → live. Client de-duplicates by `seq` too.
 - **AI path (planned, Phase 5):** persisted job → separate worker → provider call
   with retries → persisted result → realtime event. Failures produce deterministic
   factual fallbacks explicitly marked as such.
@@ -101,8 +107,8 @@ backend/
     schemas/          Pydantic v2 request/response contracts
     services/         auth, cricket_engine, scoring_service, match_queries
     simulator/        demo data, outcome generator, leader lease, runner
-    workers/          simulator_worker entrypoint (ai worker planned)
-    realtime/         WebSocket hub, replay, outbox publisher (planned Phase 3)
+    workers/          simulator_worker and outbox_worker entrypoints
+    realtime/         channels, outbox_publisher, Redis hub, /ws handler
     ai/               provider interface, prompts, guards (planned Phase 5)
     middleware/       request id, security headers
     utils/
@@ -114,7 +120,7 @@ scripts/              seed_admin.py, websocket_load_test.py (planned Phase 7)
 docs/                 DATABASE_SCHEMA.md and later protocol/report notes
 ```
 
-## 4. Current implementation (through Phase 2)
+## 4. Current implementation (through Phase 3)
 
 ### Phase 1 — foundation and accounts
 
@@ -208,11 +214,60 @@ docs/                 DATABASE_SCHEMA.md and later protocol/report notes
   `simulator` share `x-backend-env` including `SIMULATOR_*` settings.
   `ai-worker` remains a profiled placeholder for Phase 5.
 
+### Phase 3 — transactional outbox, Redis fan-out and WebSocket live feed
+
+- **Schema unchanged:** migration `0002_cricket` remains the latest; outbox
+  `payload` JSONB already stores the exact wire event. Phase 3 starts writing
+  `published_at`.
+- **Outbox publisher worker** (`app/realtime/outbox_publisher.py`,
+  `app/workers/outbox_worker.py`):
+  - selects up to 16 candidate matches with unpublished rows ordered by oldest
+    unpublished id, takes a transaction-scoped PostgreSQL advisory lock
+    `pg_try_advisory_xact_lock(hashtextextended('outbox:{match_id}', 0))` per
+    match, locks up to `OUTBOX_BATCH_SIZE` rows `ORDER BY id FOR UPDATE`,
+    publishes each JSON payload sequentially to
+    `krikbuzz:match:{match_id}:events`, marks every row in the batch with
+    `published_at` and commits;
+  - because the advisory lock and row marks share one transaction, concurrent
+    publishers cannot reorder a match; skipping a locked match never lets a later
+    row of the same match overtake earlier rows. A Redis failure rolls back all
+    marks in the batch and retries, so publication is at-least-once with
+    per-match order preserved;
+  - `run()` polls every `OUTBOX_POLL_INTERVAL_SECONDS` (default 0.1s), retries
+    failures after `OUTBOX_RETRY_SECONDS` (default 1s), writes heartbeat
+    `krikbuzz:outbox:heartbeat` (10s TTL), and stops cleanly on
+    SIGINT/SIGTERM.
+- **Realtime hub** (`app/realtime/hub.py`): one confirmed Redis Pub/Sub
+  subscription per match per API process, shared by local WebSocket clients.
+  Each connection has a bounded queue (`WEBSOCKET_BUFFER_LIMIT`, default 1000).
+  Overflow marks the connection and it closes with `1013`; Redis errors close
+  affected connections with `1011`. Payloads are JSON-validated (object with
+  non-empty `type`; `ball` requires positive integer `seq`); malformed messages
+  are dropped.
+- **WebSocket endpoint** (`app/realtime/websocket.py`, `/ws` outside `/api`):
+  - `WS /ws?matchId=<id>&since=<seq>`; validates `matchId` (`[A-Za-z0-9_-]{1,64}`)
+    and `since` (`0..2^63-1`, default 0), invalid closes `4400`;
+  - optional auth via `Authorization: Bearer` or `token`/`access_token` query;
+    a supplied token must be unrevoked, valid JWT and active DB user or closes
+    `4401`; auth infrastructure failure closes `1011`; no token is allowed for
+    the public live feed;
+  - fixed order: subscribe + confirm match channel → replay persisted ball
+    outbox payloads (`seq > since`, ascending) → drain buffered live events
+    skipping `seq <= lastSeq` → live. Unknown match closes `4404`. Lifecycle
+    events are forwarded live only (no `seq`, not replayed).
+- **Compose:** default `outbox` service uses the backend image with
+  `entrypoint: ["python", "-m", "app.workers.outbox_worker"]`, shares
+  `x-backend-env`, depends on healthy db/redis/backend and is health-checked via
+  the Redis outbox heartbeat. Nginx already proxies `/ws` with upgrade headers.
+  Pub/Sub channel names use `REALTIME_CHANNEL_PREFIX` (default `krikbuzz:match`)
+  so environments sharing a Redis server can isolate channels (tests use
+  `krikbuzz-test:match`).
+
 ### Not yet implemented
 
-WebSocket endpoint/replay pipeline, outbox publisher, predictions and
-leaderboard, moderated chat, grounded AI commentary/Ask-the-Match/summaries,
-PWA/service worker/Web Push/voice. See `IMPLEMENTATION_STATUS.md`.
+Predictions and leaderboard, moderated chat, grounded AI commentary/Ask-the-Match/
+summaries and AI worker, PWA/service worker/Web Push/voice. See
+`IMPLEMENTATION_STATUS.md`.
 
 ## 5. Data model
 
@@ -226,7 +281,7 @@ PWA/service worker/Web Push/voice. See `IMPLEMENTATION_STATUS.md`.
 | `teams` / `players` | Two teams, 11 players each; batting and bowling orders; bowling option order. |
 | `innings` | Live score projection + current striker/non-striker/bowler state; one live innings per cycle via partial unique index. |
 | `balls` | Raw persisted deliveries; global identity `seq`; over/delivery positions and complete run/extra/wicket fields. |
-| `outbox_events` | Transactional outbox rows for match/cycle/innings lifecycle and each ball; uniquely tied to a ball via nullable unique `ball_id`; currently unpublished (Phase 3 publishes). |
+| `outbox_events` | Transactional outbox rows for match/cycle/innings lifecycle and each ball; uniquely tied to a ball via nullable unique `ball_id`; **Phase 3 publisher publishes to Redis and sets `published_at`** (at-least-once, per-match order). |
 
 Key implemented constraints (full list in
 [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md)):
@@ -274,13 +329,15 @@ Key constraints planned:
 - Outbox rows carry the ball `seq` on `ball` events (and `innings_completed`
   rows reference the completing ball's `seq`); lifecycle events written before
   any delivery (`match_started`, `cycle_started`, `innings_started`) and
-  `cycle_completed` have `seq = NULL`. Phase 3's publisher orders events using
-  PostgreSQL `outbox_events.id` plus per-match `seq` where needed.
-- Phase 3 clients will track `lastSeq` and ignore any event with `seq <= lastSeq`;
-  a detected gap triggers REST replay, because WebSocket is not trusted to be
-  complete.
+  `cycle_completed` have `seq = NULL`. The outbox publisher orders rows strictly
+  per match by PostgreSQL `outbox_events.id` (insertion order), which equals
+  delivery order for ball events, while an advisory lock prevents concurrent
+  publishers from interleaving a match.
+- Clients track `lastSeq` and ignore any event with `seq <= lastSeq` (server
+  does the same for buffered live events); a detected gap triggers REST replay,
+  because WebSocket is not trusted to be complete.
 
-## 7. Transactional outbox and realtime delivery _(Phase 2 persisted; publisher/WebSocket planned for Phase 3)_
+## 7. Transactional outbox and realtime delivery (implemented, Phase 3)
 
 ```mermaid
 sequenceDiagram
@@ -293,40 +350,57 @@ sequenceDiagram
   participant C as Fan WebSocket
 
   S->>DB: BEGIN; lock match/cycle/innings; insert ball(seq); update projection; insert outbox rows; next innings/cycle; COMMIT
-  P->>DB: SELECT unpublished ORDER BY id FOR UPDATE SKIP LOCKED (Phase 3)
-  P->>R: PUBLISH match:{id} event
-  P->>DB: mark published
+  P->>DB: BEGIN; pick match candidate; pg_try_advisory_xact_lock(outbox:{match_id}); SELECT unpublished ORDER BY id FOR UPDATE
+  P->>R: PUBLISH krikbuzz:match:{id}:events payload (in id order)
+  P->>DB: set published_at; COMMIT
   R-->>A: event
   R-->>B: event
   A-->>C: {"type":"ball","seq":N,...}
 ```
 
-- **Implemented now:** every write stores its outbox rows atomically with the
-  state change (`match_started`, `cycle_started`, `innings_started`, `ball`,
-  `innings_completed`, `cycle_completed`). Nothing publishes them yet;
-  `published_at` remains `NULL` and no WebSocket endpoint exists. Outbox failures
-  cannot leave partial state because all rows share the transaction.
-- **Planned Phase 3:** a dedicated outbox publisher worker publishes
-  unpublished rows to Redis Pub/Sub (at-least-once, per-match order preserved),
-  marks `published_at`, and slow WebSocket clients recover via PostgreSQL
-  replay. Publishing is at-least-once; idempotency is at the consumer and
-  client. Redis Pub/Sub is fire-and-forget; PostgreSQL replay repairs missed
-  events.
+- **Writing:** every write stores its outbox rows atomically with the state
+  change (`match_started`, `cycle_started`, `innings_started`, `ball`,
+  `innings_completed`, `cycle_completed`). A failure while writing cannot leave
+  partial state because all rows share the transaction.
+- **Publishing:** `OutboxPublisher` drains unpublished rows per match under a
+  transaction-scoped advisory lock, selects up to `OUTBOX_BATCH_SIZE` rows
+  `ORDER BY id FOR UPDATE`, publishes them sequentially to Redis Pub/Sub, marks
+  `published_at`, and commits. Any Redis error rolls back the whole batch so the
+  next attempt republishes it. This is **at-least-once** (duplicates can occur
+  after a crash between Redis publish and commit); per-match ordering is
+  preserved; different matches do not block each other. `SKIP LOCKED` is not
+  used because skipping a locked row could publish a later row of the same match
+  out of order.
+- **Fan-out:** each API process holds at most one confirmed Redis subscription
+  per match and fans events into bounded per-connection buffers; publish
+  failures close affected sockets with `1011` so clients reconnect, read buffer
+  overflow closes with `1013` with a hint to reconnect with `since`. Redis
+  Pub/Sub is fire-and-forget; PostgreSQL replay repairs missed events.
+- **Reconnect replay:** `/ws?matchId=<id>&since=<lastSeq>` subscribes and
+  confirms the live channel first, buffers live events, replays persisted ball
+  outbox payloads with `seq > since` in ascending order from PostgreSQL, then
+  drains the buffer skipping `seq <= lastSeq`. Lifecycle events are live-only
+  and not replayed because they carry no `seq`. Clients also de-duplicate balls
+  by `seq`.
 
-### WebSocket reconnect algorithm (contract, planned Phase 3)
+### WebSocket contract (implemented)
 
-1. Client opens `/ws?matchId=<id>&since=<lastSeq>` (optional JWT for identity).
-2. Server validates match/params; optional token authentication.
-3. Server subscribes to the Redis live channel and **confirms** the subscription.
-4. Server buffers live events received during catch-up.
-5. Server queries persisted balls with `seq > since` in ascending order.
-6. Server sends those balls in order (batched if large).
-7. Server drains the buffer, skipping `seq <= lastSent`.
-8. Server switches to live streaming; duplicates are ignored by the client too.
-
-The replay query is never started before the live subscription exists, which closes
-the race between "read history" and "start live". Phase 3 tests will inject
-deliveries during catch-up to prove no gap or duplicate.
+- Path `WS /ws?matchId=<id>&since=<seq>` (outside `/api`, proxied by Nginx);
+  `since` optional default `0`; `matchId` safe alphabet `[A-Za-z0-9_-]{1,64}`.
+- Optional `Authorization: Bearer <token>` or `token`/`access_token` query; when
+  present the token is verified (JWT, Redis revocation, active DB user) or the
+  socket closes `4401`; auth infrastructure errors close `1011`. Public live
+  feed needs no token.
+- Close codes: `4400` invalid params, `4401` unauthenticated invalid token,
+  `4404` match not found, `1013` live buffer overflow (retry with `since`),
+  `1011` subscription/replay/auth infrastructure failure.
+- Every ball delivery is the stored outbox payload
+  `{"type":"ball","seq":N,...}`; lifecycle payloads are the stored JSON objects
+  with `type`/`match_id` etc.
+- Verified with a real Uvicorn server and `websockets` client: replay order,
+  live delivery through Nginx, replay/live race with 80 historical + 20
+  concurrent deliveries (contiguous 1..100), duplicate/malformed suppression,
+  overflow close, shared multi-client subscription and two-hub fan-out.
 
 ## 8. Simulator (implemented, Phase 2)
 
@@ -482,33 +556,42 @@ are asynchronous via a persistent `ai_jobs` queue.
 - The frontend route guard revalidates `/api/auth/me` and redirects non-admins,
   but this is UX only; every admin API endpoint enforces the database role.
 - Phase 1 auth rate limiting fails open if Redis is unavailable (availability
-  choice for login/signup). Future chat rate limiting and moderation must fail
+  choice for login/signup). Chat rate limiting and moderation (Phase 5) must fail
   closed as specified.
+- WebSocket `/ws`: `matchId` restricted to a safe alphabet because it is part of
+  the Redis channel; `since` bounded to bigint; optional tokens are validated
+  with the same JWT/revocation/DB-active-user checks as REST (fail closed `1011`
+  when auth infrastructure fails); Redis payloads are JSON-validated before
+  fan-out; per-connection queues are bounded; malformed/unauthenticated
+  connections are closed with explicit codes. Public live feed exposes only
+  persisted public match event payloads.
 
 Known trade-off: the SPA stores the access token in `localStorage` to satisfy the
 token-in-JSON API contract. This is XSS-exposed; mitigations are a strict CSP,
 React escaping, short token lifetime, and logout revocation. A production hardening
 step would use an HttpOnly cookie/BFF while keeping the contract response.
 
-## 14. Deployment _(Phase 1–2 local stack; production is Phase 8)_
+## 14. Deployment _(local stack through Phase 3; production is Phase 8)_
 
 - Docker Compose project `krikbuzz-live`: PostgreSQL 16, Redis 7, backend
   (`Dockerfile.backend`, Alembic on start), frontend (Nginx multi-stage image),
-  and Phase 2 `simulator` worker. All five have health checks.
-- The `simulator` service uses the backend image with
-  `entrypoint: ["python", "-m", "app.workers.simulator_worker"]`, depends on
-  healthy db/redis/backend, and is health-checked through the Redis heartbeat
-  key. It is not gated behind a profile. `ai-worker` remains a profiled
-  placeholder for Phase 5.
+  `simulator` worker and `outbox` publisher worker. All six have health checks.
+- The `simulator` and `outbox` services use the backend image with worker
+  entrypoints (`python -m app.workers.simulator_worker`,
+  `python -m app.workers.outbox_worker`), depend on healthy db/redis/backend,
+  and are health-checked through their Redis heartbeat keys. Neither is gated
+  behind a profile. `ai-worker` remains a profiled placeholder for Phase 5.
 - Nginx serves the SPA and proxies `/api` and `/ws` to the backend, giving
   same-origin requests; it adds CSP/security headers and SPA fallback, and exposes
-  `/healthz` for the container health check.
+  `/healthz` for the container health check. Its `/ws` proxy includes WebSocket
+  Upgrade/Connection headers and long read/send timeouts.
 - Local host ports are isolated (`55432` PostgreSQL, `56379` Redis, `8000` API,
   `5173` web) and configurable through `.env`, so the project does not collide
   with other local databases.
-- The local stack has been rebuilt with the Phase 2 backend/simulator images and
-  verified end to end (simulator cadence, lease/fence, restart continuity,
-  API/Nginx reads, replayed scorecard agreement).
+- The local stack was rebuilt with the Phase 3 backend/simulator/outbox images
+  and verified end to end: all six containers healthy, outbox backlog drained
+  and live rows published in order, WebSocket replay + live delivery verified
+  through Nginx, and logs free of credentials/URLs.
 - Production requires external managed PostgreSQL/Redis (or durable volumes), a
   strong `SECRET_KEY`, explicit CORS origins, HTTPS/WSS termination and
   long-running workers. No paid resource will be provisioned without developer
@@ -525,8 +608,12 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
   Scorecard replay currently loads all balls for a cycle per request, which is
   small for T20 demo scale; production can cache/snapshot cycle scorecards or
   add read replicas. Partition large ball/outbox tables by cycle if needed.
-- Outbox publisher uses `FOR UPDATE SKIP LOCKED` so multiple publishers can drain
-  safely while preserving per-match order via partition keys.
+- Outbox publisher uses per-match transaction advisory locks (`hashtextextended`
+  of `outbox:{match_id}`) plus `FOR UPDATE` row locks so multiple publishers can
+  drain independent matches concurrently while preserving per-match insertion
+  order; batch size bounds transaction/Redis work per poll. If outbox throughput
+  becomes a bottleneck, partition by match or increase batch size/parallel
+  worker count; `published_at` index candidate keeps polling cheap.
 - Rate limits and leases live in Redis; keys are namespaced and TTL-bound.
 - AI work is decoupled and rate-limited; commentary backlog must never affect ball
   delivery. AI workers scale horizontally with idempotent jobs.
@@ -542,7 +629,9 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
 |---|---|---|
 | Global `seq` for all matches | one monotonic cursor, simple outbox ordering | per-match filters needed; gaps across matches/rollbacks are normal; not gapless |
 | PostgreSQL projections + raw balls, scorecard APIs replay balls | fast match-list reads, auditable source; tests prove agreement | replay cost grows with history (fine at T20 scale) |
-| Redis Pub/Sub (not Streams) | simple, low latency, matches requirement | no durability; PostgreSQL replay is mandatory (Phase 3) |
+| Redis Pub/Sub (not Streams) | simple, low latency, matches requirement | no durability; PostgreSQL replay is mandatory (implemented Phase 3: ball replay via `since`) |
+| Per-match outbox advisory lock + `FOR UPDATE` batches | strict per-match ordering with concurrent publishers; no out-of-order skip | one match drains serially (fine for T20 cadence); advisory lock held across Redis publishes |
+| At-least-once WebSocket delivery with `seq` de-duplication | no lost events after crashes; server/client skip stale `seq` | occasional duplicate ball frames possible; clients must track `lastSeq` |
 | Redis leader lease + PostgreSQL fencing token | single autonomous writer, safe takeover after pause/Redis loss | extra DB write only on leader claim |
 | Probabilistic state-aware simulator | realistic varied T20 outcomes without an external feed | not a deterministic replay of a real match; RNG seed not persisted |
 | JWT in localStorage | contract-compatible, simple | XSS exposure; mitigated, documented |
@@ -559,16 +648,45 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
   (`/docs` for OpenAPI), built from `Dockerfile.backend`.
 - Simulator container: `krikbuzz-live-simulator-1` (worker entrypoint, no host
   port), auto-started with the default stack; health is the Redis heartbeat.
+- Outbox container: `krikbuzz-live-outbox-1` (worker entrypoint, no host port),
+  auto-started with the default stack; health is `krikbuzz:outbox:heartbeat`.
 - Frontend container: `krikbuzz-live-frontend-1` on `http://localhost:5173`
   (Nginx serving the production SPA and proxying `/api` and `/ws`).
 - Local dev (outside app containers): Vite on `http://localhost:5173` proxies
   `/api` and `/ws` to `http://127.0.0.1:8000`; FastAPI/Uvicorn runs locally with
-  `backend/.venv`; run the simulator locally with
-  `python -m app.workers.simulator_worker` after `alembic upgrade head` and
-  against the host-mapped `DATABASE_URL` / `REDIS_URL`.
+  `backend/.venv`; run workers locally with
+  `python -m app.workers.simulator_worker` and
+  `python -m app.workers.outbox_worker` after `alembic upgrade head` and against
+  the host-mapped `DATABASE_URL` / `REDIS_URL`.
 - Simulator settings (`.env.example`): `SIMULATOR_INTERVAL_SECONDS=2.5`,
   `SIMULATOR_LEASE_TTL_SECONDS=10`, `SIMULATOR_RETRY_SECONDS=1`.
+- Outbox/realtime settings (`.env.example`):
+  `OUTBOX_POLL_INTERVAL_SECONDS=0.1`, `OUTBOX_BATCH_SIZE=200`,
+  `OUTBOX_RETRY_SECONDS=1`, `WEBSOCKET_BUFFER_LIMIT=1000`,
+  `REALTIME_CHANNEL_PREFIX=krikbuzz:match` (test suite uses
+  `krikbuzz-test:match` because Redis Pub/Sub channels are global across Redis
+  DB numbers).
 - Tests use a separate PostgreSQL database (`krikbuzz_test` on port 55432) and
   Redis database 15; the test suite creates the database, runs Alembic migrations
   and truncates/flushes state between tests. They never touch the `krikbuzz`
-  development database data.
+  development database data. WebSocket tests run a real Uvicorn server on an
+  ephemeral localhost port with the `websockets` client.
+
+## 18. Verification summary (Phase 3)
+
+- Backend suite: **151 passed** (135 prior + 16 Phase 3) against real PostgreSQL
+  16 and Redis 7; Ruff check/format clean; mypy clean in 50 source files.
+- New tests: `tests/test_outbox.py` (6; ordered atomic batches, failure rollback
+  and at-least-once retry, concurrent publishers, heartbeat/stop) and
+  `tests/test_realtime_ws.py` (10; real Uvicorn + `websockets` replay/live race,
+  dedupe, auth/close codes, overflow, hub fan-out/cleanup, two hubs).
+- Frontend unchanged: lint/typecheck clean, 11 tests pass, production build
+  succeeds.
+- Docker live check: six healthy services; persisted outbox backlog drained and
+  live events published in order; Nginx `/ws` replay matched exact stored outbox
+  payloads then received contiguous live balls; DB showed 0 unpublished rows and
+  0 published-before-unpublished inversions; logs scanned clean for secrets.
+- Honest limitations: at-least-once duplicates possible; lifecycle events live
+  only (not replayed); no WebSocket auto-resume on Redis loss (client reconnects
+  with `since`); no WS rate limiting/load tests yet; frontend does not consume
+  `/ws` yet. See `IMPLEMENTATION_STATUS.md` for the full list.

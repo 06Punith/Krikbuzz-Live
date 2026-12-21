@@ -22,6 +22,9 @@ os.environ["CORS_ORIGINS"] = '["http://localhost:5173","http://127.0.0.1:5173"]'
 os.environ["AUTH_RATE_LIMIT_ATTEMPTS"] = "10"
 os.environ["AUTH_RATE_LIMIT_WINDOW_SECONDS"] = "60"
 os.environ["TRUST_PROXY_HEADERS"] = "false"
+# Redis Pub/Sub channels are global across logical databases; use a separate
+# prefix so the test suite never receives live events from the dev stack.
+os.environ["REALTIME_CHANNEL_PREFIX"] = "krikbuzz-test:match"
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = BACKEND_DIR.parent

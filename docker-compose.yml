@@ -20,6 +20,11 @@ x-backend-env: &backend-env
   SIMULATOR_INTERVAL_SECONDS: ${SIMULATOR_INTERVAL_SECONDS:-2.5}
   SIMULATOR_LEASE_TTL_SECONDS: ${SIMULATOR_LEASE_TTL_SECONDS:-10}
   SIMULATOR_RETRY_SECONDS: ${SIMULATOR_RETRY_SECONDS:-1}
+  OUTBOX_POLL_INTERVAL_SECONDS: ${OUTBOX_POLL_INTERVAL_SECONDS:-0.1}
+  OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-200}
+  OUTBOX_RETRY_SECONDS: ${OUTBOX_RETRY_SECONDS:-1}
+  WEBSOCKET_BUFFER_LIMIT: ${WEBSOCKET_BUFFER_LIMIT:-1000}
+  REALTIME_CHANNEL_PREFIX: ${REALTIME_CHANNEL_PREFIX:-krikbuzz:match}
 
 services:
   db:
@@ -130,6 +135,36 @@ services:
           "python",
           "-c",
           "import os, redis; assert redis.from_url(os.environ['REDIS_URL'], socket_timeout=2).exists('krikbuzz:simulator:heartbeat')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    networks:
+      - krikbuzz
+
+  # Phase 3: transactional outbox publisher (PostgreSQL -> Redis Pub/Sub).
+  outbox:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    restart: unless-stopped
+    entrypoint: ["python", "-m", "app.workers.outbox_worker"]
+    environment: *backend-env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, redis; assert redis.from_url(os.environ['REDIS_URL'], socket_timeout=2).exists('krikbuzz:outbox:heartbeat')",
         ]
       interval: 10s
       timeout: 5s

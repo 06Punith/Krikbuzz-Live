@@ -1,4 +1,4 @@
-# Krikbuzz Live — Database Schema (Phase 2)
+# Krikbuzz Live — Database Schema (Phases 2–3)
 
 Last updated: **2026-12-21**
 
@@ -8,6 +8,8 @@ migration in `backend/migrations/versions/`.
 
 - `0001_users` — `users` (Phase 1 authentication and roles).
 - `0002_cricket` — cricket scoring tables listed below (Phase 2).
+- Phase 3 adds no migration: the outbox publisher and WebSocket replay build on
+  the existing `outbox_events` table and now set `published_at`.
 
 Apply migrations with `alembic upgrade head` from `backend/` (the backend Docker
 entrypoint does this automatically). Tests create and migrate a separate
@@ -207,8 +209,13 @@ Sequence strategy:
 ### `outbox_events`
 
 Transactional outbox written in the same transaction as every state change.
-Phase 2 persists and verifies these rows; Phase 3 will publish unpublished rows
-to Redis Pub/Sub in `seq` order (`published_at` stays `NULL` until then).
+Phase 3's `OutboxPublisher` worker drains unpublished rows per match in
+insertion order (`ORDER BY id` under a transaction-scoped advisory lock and
+`FOR UPDATE`), publishes each JSONB payload to Redis Pub/Sub channel
+`{REALTIME_CHANNEL_PREFIX}:{match_id}:events` (default
+`krikbuzz:match:{match_id}:events`), marks `published_at` for the batch, and
+commits. Publication is at-least-once (a Redis publish followed by rollback is
+re-published on retry) and preserves per-match order.
 
 | Column | Type | Notes |
 |---|---|---|
@@ -220,10 +227,25 @@ to Redis Pub/Sub in `seq` order (`published_at` stays `NULL` until then).
 | `event_type` | `varchar(32)` | CHECK the six event types below |
 | `payload` | `jsonb` | Event payload |
 | `created_at` | `timestamptz` | Server default `now()` |
-| `published_at` | `timestamptz` | Nullable; unset until Phase 3 publisher marks delivery |
+| `published_at` | `timestamptz` | Nullable; set by the Phase 3 outbox publisher after Redis publish succeeds (batch commit marks all rows; failure rolls back marks) |
 
 Indexes: `ix_outbox_events_match_seq` on `(match_id, seq)` and partial
-`ix_outbox_events_unpublished` on `(id)` WHERE `published_at IS NULL`.
+`ix_outbox_events_unpublished` on `(id)` WHERE `published_at IS NULL`. The
+publisher's candidate selection groups by `match_id` ordered by minimum
+unpublished `id`; the partial index serves that scan and the replay query uses
+the `(match_id, seq)` index for `event_type = 'ball' AND seq > since`.
+
+Publication and replay notes:
+
+- `published_at` is publisher wall time after Redis `PUBLISH` succeeds; Redis
+  Pub/Sub is not durable, so consumers/reconnecting clients recover ball events
+  from PostgreSQL.
+- `GET /ws?matchId=<id>&since=<seq>` replays stored `ball` payloads with
+  `seq > since` in ascending `seq` (exact payloads published live), then streams
+  live events from Redis. On live delivery the server and clients skip
+  `ball` events with `seq <= lastSeq` (at-least-once duplicate tolerance).
+- Lifecycle event types carry `seq = NULL`; they are forwarded live but are not
+  replayed by the WebSocket endpoint.
 
 Event types:
 

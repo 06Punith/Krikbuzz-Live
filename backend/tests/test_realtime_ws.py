@@ -1,0 +1,612 @@
+"""Real PSQL/Redis/WebSocket integration tests for Phase 3 realtime delivery."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import urllib.parse
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any
+
+import pytest
+import uvicorn
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+from sqlalchemy import select
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
+
+from app.core.config import get_settings
+from app.core.security import decode_access_token
+from app.db.redis import get_redis
+from app.db.session import get_session_factory
+from app.main import app
+from app.models.scoring import OutboxEvent
+from app.realtime import websocket as websocket_routes
+from app.realtime.channels import match_channel
+from app.realtime.hub import RealtimeHub
+from app.realtime.outbox_publisher import OutboxPublisher
+from app.realtime.websocket import (
+    CLOSE_INTERNAL_ERROR,
+    CLOSE_MATCH_NOT_FOUND,
+    CLOSE_POLICY_VIOLATION,
+    CLOSE_TRY_AGAIN_LATER,
+    CLOSE_UNAUTHENTICATED,
+    AuthUnavailableError,
+)
+from app.services.auth_service import issue_access_token, revoke_token
+from app.services.cricket_engine import DeliverySpec
+from app.simulator.demo_data import DEMO_MATCH_ID
+from tests.cricket_helpers import deliver, deliver_sequence, initialize_demo
+from tests.helpers import create_user_direct
+
+
+@pytest.fixture
+async def ws_base_url(clean_state: None) -> AsyncIterator[str]:
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=0,
+        log_level="warning",
+        log_config=None,
+        access_log=False,
+        lifespan="on",
+    )
+    server = uvicorn.Server(config)
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+    serve_task = asyncio.create_task(server.serve())
+    try:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5.0
+        while not server.started:
+            if serve_task.done():
+                serve_task.result()
+            if loop.time() > deadline:
+                raise AssertionError("uvicorn server did not start")
+            await asyncio.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        yield f"ws://127.0.0.1:{port}/ws"
+    finally:
+        server.should_exit = True
+        try:
+            await asyncio.wait_for(serve_task, timeout=5.0)
+        except TimeoutError:
+            serve_task.cancel()
+            await asyncio.gather(serve_task, return_exceptions=True)
+
+
+def _channel(match_id: str) -> str:
+    return match_channel(match_id, prefix=get_settings().realtime_channel_prefix)
+
+
+def _new_hub(redis: Redis, *, buffer_limit: int = 1000) -> RealtimeHub:
+    return RealtimeHub(
+        redis,
+        buffer_limit=buffer_limit,
+        channel_prefix=get_settings().realtime_channel_prefix,
+    )
+
+
+def _make_publisher() -> OutboxPublisher:
+    return OutboxPublisher(
+        session_factory=get_session_factory(),
+        redis=get_redis(),
+        settings=get_settings().model_copy(update={"outbox_batch_size": 500}),
+    )
+
+
+async def _drain_outbox() -> int:
+    publisher = _make_publisher()
+    total = 0
+    while True:
+        count = await publisher.publish_one_batch()
+        if count == 0:
+            return total
+        total += count
+
+
+async def _outbox_ball_payloads(
+    match_id: str = DEMO_MATCH_ID,
+) -> dict[int, dict[str, Any]]:
+    async with get_session_factory()() as session:
+        rows = list(
+            await session.scalars(
+                select(OutboxEvent)
+                .where(
+                    OutboxEvent.match_id == match_id,
+                    OutboxEvent.event_type == "ball",
+                )
+                .order_by(OutboxEvent.seq)
+            )
+        )
+        return {int(row.seq): dict(row.payload) for row in rows}
+
+
+async def _outbox_payloads(match_id: str = DEMO_MATCH_ID) -> list[dict[str, Any]]:
+    async with get_session_factory()() as session:
+        rows = list(
+            await session.scalars(
+                select(OutboxEvent)
+                .where(OutboxEvent.match_id == match_id)
+                .order_by(OutboxEvent.id)
+            )
+        )
+        return [dict(row.payload) for row in rows]
+
+
+def _url(base_url: str, **params: object) -> str:
+    query = urllib.parse.urlencode(
+        {key: value for key, value in params.items() if value is not None}
+    )
+    return f"{base_url}?{query}" if query else base_url
+
+
+async def _wait_until(
+    predicate: Callable[[], bool | Awaitable[bool]], *, wait_seconds: float = 3.0
+) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_seconds
+    while loop.time() < deadline:
+        result = predicate()
+        if inspect.isawaitable(result):
+            result = await result
+        if result:
+            return True
+        await asyncio.sleep(0.005)
+    return False
+
+
+async def _numsub(channel: str) -> int:
+    result = await get_redis().pubsub_numsub(channel)
+    if not result:
+        return 0
+    return int(result[0][1])
+
+
+async def _numsub_is(channel: str, expected: int) -> bool:
+    return await _numsub(channel) == expected
+
+
+async def _recv_json(ws: Any, wait_seconds: float = 2.0) -> dict[str, Any]:
+    raw = await asyncio.wait_for(ws.recv(), timeout=wait_seconds)
+    assert isinstance(raw, str)
+    payload = json.loads(raw)
+    assert isinstance(payload, dict)
+    return payload
+
+
+async def _expect_close(
+    url: str,
+    code: int,
+    *,
+    headers: dict[str, str] | None = None,
+    wait_seconds: float = 2.0,
+) -> None:
+    async with connect(url, proxy=None, additional_headers=headers) as ws:
+        with pytest.raises(ConnectionClosed) as excinfo:
+            await asyncio.wait_for(ws.recv(), timeout=wait_seconds)
+    assert excinfo.value.rcvd is not None
+    assert excinfo.value.rcvd.code == code
+
+
+def _active_hub() -> RealtimeHub:
+    hub = app.state.realtime_hub
+    assert isinstance(hub, RealtimeHub)
+    return hub
+
+
+async def _sync_live(ws: Any, match_id: str) -> None:
+    """Block until this connection finished replay and streams live events."""
+    channel = _channel(match_id)
+    assert await _wait_until(lambda: _active_hub().active_matches >= 1)
+    assert await _wait_until(lambda: _numsub_is(channel, 1))
+    probe = {"type": "match_started", "match_id": match_id, "probe": "sync"}
+    await get_redis().publish(channel, json.dumps(probe))
+    assert await _recv_json(ws) == probe
+
+
+async def test_ws_rejects_invalid_params_and_unknown_match(ws_base_url: str) -> None:
+    await _expect_close(ws_base_url, CLOSE_POLICY_VIOLATION)
+    await _expect_close(_url(ws_base_url, matchId="bad id"), CLOSE_POLICY_VIOLATION)
+    await _expect_close(_url(ws_base_url, matchId="x" * 65), CLOSE_POLICY_VIOLATION)
+    await _expect_close(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=-1),
+        CLOSE_POLICY_VIOLATION,
+    )
+    await _expect_close(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since="not-a-number"),
+        CLOSE_POLICY_VIOLATION,
+    )
+    await _expect_close(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=2**63),
+        CLOSE_POLICY_VIOLATION,
+    )
+    await _expect_close(
+        _url(ws_base_url, matchId="missing-match"), CLOSE_MATCH_NOT_FOUND
+    )
+    assert await _wait_until(lambda: _active_hub().active_matches == 0)
+
+
+async def test_ws_authenticates_optional_tokens_fail_closed(
+    ws_base_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await initialize_demo()
+    await deliver_sequence([DeliverySpec()])
+    await _drain_outbox()
+
+    await _expect_close(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, token="not-a-jwt"),
+        CLOSE_UNAUTHENTICATED,
+    )
+    await _expect_close(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID),
+        CLOSE_UNAUTHENTICATED,
+        headers={"Authorization": "Basic not-bearer"},
+    )
+
+    user = await create_user_direct(email="ws-fan@example.com")
+    token, _ = issue_access_token(user)
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=0, token=token),
+        proxy=None,
+    ) as ws:
+        payload = await _recv_json(ws)
+        assert payload["type"] == "ball"
+        assert payload["seq"] == 1
+
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=0),
+        proxy=None,
+        additional_headers={"Authorization": f"Bearer {token}"},
+    ) as ws:
+        payload = await _recv_json(ws)
+        assert payload["type"] == "ball"
+        assert payload["seq"] == 1
+
+    decoded = decode_access_token(token)
+    await revoke_token(get_redis(), jti=decoded.jti, expires_at=decoded.expires_at)
+    await _expect_close(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, token=token),
+        CLOSE_UNAUTHENTICATED,
+    )
+
+    inactive = await create_user_direct(
+        email="ws-inactive@example.com", is_active=False
+    )
+    inactive_token, _ = issue_access_token(inactive)
+    await _expect_close(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, token=inactive_token),
+        CLOSE_UNAUTHENTICATED,
+    )
+
+    async def unavailable(_token: str) -> bool:
+        raise AuthUnavailableError
+
+    monkeypatch.setattr(websocket_routes, "_authenticate_token", unavailable)
+    await _expect_close(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, token=token),
+        CLOSE_INTERNAL_ERROR,
+    )
+
+
+async def test_ws_replays_after_since_then_streams_live_balls(
+    ws_base_url: str,
+) -> None:
+    await initialize_demo()
+    await deliver_sequence([DeliverySpec() for _ in range(3)])
+    await _drain_outbox()
+    persisted = await _outbox_ball_payloads()
+    assert sorted(persisted) == [1, 2, 3]
+
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=1), proxy=None
+    ) as ws:
+        assert await _recv_json(ws) == persisted[2]
+        assert await _recv_json(ws) == persisted[3]
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), timeout=0.3)
+
+        recorded = await deliver(DeliverySpec())
+        assert recorded.seq == 4
+        assert await _drain_outbox() == 1
+        live = await _recv_json(ws)
+        assert live["type"] == "ball"
+        assert live["seq"] == 4
+        persisted = await _outbox_ball_payloads()
+        assert live == persisted[4]
+
+        recorded = await deliver(DeliverySpec())
+        assert recorded.seq == 5
+        assert await _drain_outbox() == 1
+        persisted = await _outbox_ball_payloads()
+        assert await _recv_json(ws) == persisted[5]
+
+    assert await _wait_until(lambda: _active_hub().active_matches == 0)
+    assert await _wait_until(
+        lambda: _numsub_is(_channel(DEMO_MATCH_ID), 0), wait_seconds=2.0
+    )
+
+    # Missing since defaults to 0 and replays every persisted ball in order.
+    async with connect(_url(ws_base_url, matchId=DEMO_MATCH_ID), proxy=None) as ws:
+        replayed = [await _recv_json(ws) for _ in range(5)]
+        assert [payload["seq"] for payload in replayed] == [1, 2, 3, 4, 5]
+        assert all(payload["type"] == "ball" for payload in replayed)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), timeout=0.3)
+    assert await _wait_until(lambda: _active_hub().active_matches == 0)
+    assert await _wait_until(
+        lambda: _numsub_is(_channel(DEMO_MATCH_ID), 0), wait_seconds=2.0
+    )
+
+    # since at the head suppresses history and still receives the next live ball.
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=5), proxy=None
+    ) as ws:
+        assert await _wait_until(lambda: _active_hub().active_matches == 1)
+        assert await _wait_until(lambda: _numsub_is(_channel(DEMO_MATCH_ID), 1))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), timeout=0.2)
+        recorded = await deliver(DeliverySpec())
+        assert recorded.seq == 6
+        assert await _drain_outbox() == 1
+        persisted = await _outbox_ball_payloads()
+        payload = await _recv_json(ws)
+        assert payload == persisted[6]
+    assert await _wait_until(
+        lambda: _active_hub().active_matches == 0
+        and _numsub_is(_channel(DEMO_MATCH_ID), 0)
+    )
+
+
+async def test_outbox_publisher_to_ws_delivers_lifecycle_and_balls(
+    ws_base_url: str,
+) -> None:
+    await initialize_demo()
+    expected = await _outbox_payloads()
+    assert [payload["type"] for payload in expected] == [
+        "match_started",
+        "cycle_started",
+        "innings_started",
+    ]
+
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=0), proxy=None
+    ) as ws:
+        await _sync_live(ws, DEMO_MATCH_ID)
+        await deliver(DeliverySpec())
+        await deliver(DeliverySpec())
+        assert await _drain_outbox() == 5
+
+        messages = [await _recv_json(ws) for _ in range(5)]
+        assert messages[:3] == expected
+        assert [message["type"] for message in messages] == [
+            "match_started",
+            "cycle_started",
+            "innings_started",
+            "ball",
+            "ball",
+        ]
+        ball_messages = messages[3:]
+        assert [payload["seq"] for payload in ball_messages] == [1, 2]
+        assert all(payload["type"] == "ball" for payload in ball_messages)
+        assert ball_messages == [
+            payload
+            for payload in await _outbox_payloads(DEMO_MATCH_ID)
+            if payload["type"] == "ball"
+        ]
+
+
+async def test_ws_replay_live_race_is_gap_free_and_deduplicated(
+    ws_base_url: str,
+) -> None:
+    await initialize_demo()
+    await deliver_sequence([DeliverySpec() for _ in range(80)])
+    await _drain_outbox()
+    expected_total = 100
+    received: list[dict[str, Any]] = []
+
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=0), proxy=None
+    ) as ws:
+
+        async def deliver_live() -> None:
+            for _ in range(expected_total - 80):
+                await deliver(DeliverySpec())
+                await _drain_outbox()
+                await asyncio.sleep(0.002)
+
+        producer = asyncio.create_task(deliver_live())
+        try:
+            while len(received) < expected_total:
+                received.append(await _recv_json(ws, wait_seconds=5.0))
+            await asyncio.wait_for(producer, timeout=10.0)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(ws.recv(), timeout=0.3)
+        finally:
+            if not producer.done():
+                producer.cancel()
+                await asyncio.gather(producer, return_exceptions=True)
+
+    persisted = await _outbox_ball_payloads()
+    assert len(persisted) == expected_total
+    seqs = [payload["seq"] for payload in received]
+    assert all(payload["type"] == "ball" for payload in received)
+    assert seqs == list(range(1, expected_total + 1))
+    assert seqs == sorted(persisted)
+    assert received == [persisted[seq] for seq in seqs]
+
+
+async def test_ws_skips_stale_duplicate_and_malformed_live_events(
+    ws_base_url: str,
+) -> None:
+    await initialize_demo()
+    await deliver_sequence([DeliverySpec() for _ in range(4)])
+    await _drain_outbox()
+    channel = _channel(DEMO_MATCH_ID)
+    redis = get_redis()
+
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=4), proxy=None
+    ) as ws:
+        await _sync_live(ws, DEMO_MATCH_ID)
+
+        recorded = await deliver(DeliverySpec())
+        assert recorded.seq == 5
+        persisted = await _outbox_ball_payloads()
+        payload_five = persisted[5]
+        for malformed in (
+            "not-json",
+            json.dumps({"type": "ball"}),
+            json.dumps({"type": "ball", "seq": "5"}),
+            json.dumps({"type": "ball", "seq": 0}),
+            json.dumps({"type": ""}),
+        ):
+            await redis.publish(channel, malformed)
+        encoded_five = json.dumps(payload_five)
+        await redis.publish(channel, encoded_five)
+        await redis.publish(channel, encoded_five)
+        await redis.publish(channel, json.dumps(persisted[4]))
+        await redis.publish(channel, encoded_five)
+
+        message = await _recv_json(ws)
+        assert message == payload_five
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), timeout=0.4)
+
+        recorded = await deliver(DeliverySpec())
+        assert recorded.seq == 6
+        persisted = await _outbox_ball_payloads()
+        encoded_six = json.dumps(persisted[6])
+        await redis.publish(channel, encoded_six)
+        await redis.publish(channel, encoded_five)
+        await redis.publish(channel, encoded_six)
+        assert await _recv_json(ws) == persisted[6]
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), timeout=0.4)
+
+
+async def test_ws_closes_with_retry_later_when_live_buffer_overflowed(
+    ws_base_url: str,
+) -> None:
+    await initialize_demo()
+    await _drain_outbox()
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=0), proxy=None
+    ) as ws:
+        hub = _active_hub()
+        assert await _wait_until(lambda: hub.active_matches == 1)
+        subscription = hub._subscriptions[DEMO_MATCH_ID]
+        subscribers = list(subscription.subscribers)
+        assert len(subscribers) == 1
+        subscribers[0].overflowed = True
+        subscribers[0].wakeup.set()
+        with pytest.raises(ConnectionClosed) as excinfo:
+            await asyncio.wait_for(ws.recv(), timeout=1.5)
+        assert excinfo.value.rcvd is not None
+        assert excinfo.value.rcvd.code == CLOSE_TRY_AGAIN_LATER
+    assert await _wait_until(lambda: _active_hub().active_matches == 0)
+
+
+async def test_hub_shares_subscription_fans_out_and_unsubscribes() -> None:
+    hub = _new_hub(get_redis(), buffer_limit=10)
+    channel = _channel("hub-match")
+    try:
+        first = await hub.subscribe("hub-match")
+        second = await hub.subscribe("hub-match")
+        assert hub.active_matches == 1
+        assert await _numsub(channel) == 1
+
+        events = [
+            {"type": "ball", "match_id": "hub-match", "seq": 1},
+            {"type": "innings_completed", "match_id": "hub-match"},
+        ]
+        for event in events:
+            await get_redis().publish(channel, json.dumps(event))
+
+        assert await _wait_until(
+            lambda: first.queue.qsize() == 2 and second.queue.qsize() == 2
+        )
+        assert [first.queue.get_nowait() for _ in range(2)] == events
+        assert [second.queue.get_nowait() for _ in range(2)] == events
+
+        # Malformed Redis payloads are dropped and never fan out.
+        for invalid in (
+            "not-json",
+            json.dumps(["not", "a", "dict"]),
+            json.dumps({"type": "ball"}),
+            json.dumps({"type": "ball", "seq": 0}),
+            json.dumps({"type": "ball", "seq": True}),
+        ):
+            await get_redis().publish(channel, invalid)
+        await asyncio.sleep(0.15)
+        assert first.queue.empty()
+        assert second.queue.empty()
+        assert not first.overflowed and not second.overflowed
+        assert not first.failed and not second.failed
+
+        await hub.unsubscribe("hub-match", first)
+        assert hub.active_matches == 1
+        assert await _numsub(channel) == 1
+        await hub.unsubscribe("hub-match", second)
+        assert hub.active_matches == 0
+        assert await _wait_until(lambda: _numsub_is(channel, 0))
+    finally:
+        await hub.close()
+
+
+async def test_hub_fans_out_across_two_process_hubs() -> None:
+    first_hub = _new_hub(get_redis(), buffer_limit=5)
+    second_hub = _new_hub(get_redis(), buffer_limit=5)
+    channel = _channel("multi-hub")
+    try:
+        first = await first_hub.subscribe("multi-hub")
+        second = await second_hub.subscribe("multi-hub")
+        # Each API process holds its own Redis subscription for the match.
+        assert await _numsub(channel) == 2
+        event = {"type": "ball", "match_id": "multi-hub", "seq": 7}
+        await get_redis().publish(channel, json.dumps(event))
+        assert await _wait_until(
+            lambda: first.queue.qsize() == 1 and second.queue.qsize() == 1
+        )
+        assert first.queue.get_nowait() == event
+        assert second.queue.get_nowait() == event
+    finally:
+        await first_hub.close()
+        await second_hub.close()
+    assert await _wait_until(lambda: _numsub_is(channel, 0))
+
+
+async def test_hub_overflow_and_subscribe_failure_cleanup() -> None:
+    hub = _new_hub(get_redis(), buffer_limit=2)
+    channel = _channel("small-buffer")
+    try:
+        subscriber = await hub.subscribe("small-buffer")
+        for seq in (1, 2, 3):
+            await get_redis().publish(
+                channel,
+                json.dumps({"type": "ball", "seq": seq}),
+            )
+        assert await _wait_until(lambda: subscriber.overflowed)
+        assert subscriber.wakeup.is_set()
+        assert subscriber.queue.qsize() == 2
+        assert not subscriber.failed
+        await hub.unsubscribe("small-buffer", subscriber)
+        assert await _wait_until(lambda: _numsub_is(channel, 0))
+    finally:
+        await hub.close()
+
+    unreachable = Redis.from_url(
+        "redis://127.0.0.1:1/0",
+        socket_connect_timeout=0.2,
+        socket_timeout=0.2,
+    )
+    failed_hub = _new_hub(unreachable, buffer_limit=2)
+    try:
+        with pytest.raises(RedisError):
+            await failed_hub.subscribe("no-redis")
+        assert failed_hub.active_matches == 0
+    finally:
+        await failed_hub.close()
+        await unreachable.aclose()
