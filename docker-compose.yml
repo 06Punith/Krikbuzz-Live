@@ -1,0 +1,151 @@
+# Krikbuzz Live - isolated Docker Compose stack.
+# Project name, network, volumes and host ports are unique to this repo, so it can
+# run alongside other local projects without collisions.
+name: krikbuzz-live
+
+x-backend-env: &backend-env
+  ENVIRONMENT: ${ENVIRONMENT:-local}
+  DEBUG: ${DEBUG:-false}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  SECRET_KEY: ${SECRET_KEY:-}
+  ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-120}
+  JWT_ISSUER: ${JWT_ISSUER:-krikbuzz-live}
+  JWT_AUDIENCE: ${JWT_AUDIENCE:-krikbuzz-fans}
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-krikbuzz}:${POSTGRES_PASSWORD:-krikbuzz_local_dev}@db:5432/${POSTGRES_DB:-krikbuzz}
+  REDIS_URL: redis://redis:6379/0
+  CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:5173","http://127.0.0.1:5173"]}
+  TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+  AUTH_RATE_LIMIT_ATTEMPTS: ${AUTH_RATE_LIMIT_ATTEMPTS:-10}
+  AUTH_RATE_LIMIT_WINDOW_SECONDS: ${AUTH_RATE_LIMIT_WINDOW_SECONDS:-60}
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-krikbuzz}
+      POSTGRES_USER: ${POSTGRES_USER:-krikbuzz}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-krikbuzz_local_dev}
+      TZ: UTC
+      PGTZ: UTC
+    ports:
+      - "${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - krikbuzz_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-krikbuzz} -d ${POSTGRES_DB:-krikbuzz}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - krikbuzz
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    ports:
+      - "${REDIS_PORT:-56379}:6379"
+    volumes:
+      - krikbuzz_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - krikbuzz
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    restart: unless-stopped
+    environment: *backend-env
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks:
+      - krikbuzz
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - krikbuzz
+
+  # Phase 2: dedicated simulator process. Defined as a profile so it is not started
+  # before the simulator exists.
+  simulator:
+    profiles: ["workers"]
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.simulator_worker"]
+    environment: *backend-env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - krikbuzz
+
+  # Phase 5: dedicated AI worker.
+  ai-worker:
+    profiles: ["workers"]
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.ai_worker"]
+    environment: *backend-env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - krikbuzz
+
+networks:
+  krikbuzz:
+    name: krikbuzz-live-net
+    driver: bridge
+
+volumes:
+  krikbuzz_pgdata:
+    name: krikbuzz-live-pgdata
+  krikbuzz_redisdata:
+    name: krikbuzz-live-redisdata
