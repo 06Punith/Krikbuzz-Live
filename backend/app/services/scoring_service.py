@@ -165,6 +165,23 @@ def _ball_event_payload(
             "legal_balls": progress.legal_balls,
             "overs": progress.overs,
         },
+        # Authoritative post-delivery projection state so a live scoreboard does
+        # not have to re-derive cricket rules (strike rotation, new batter or
+        # bowler changes) in the browser. Older persisted rows omit this key.
+        "innings_state": {
+            "striker_id": (
+                str(progress.striker_id) if progress.striker_id is not None else None
+            ),
+            "non_striker_id": (
+                str(progress.non_striker_id)
+                if progress.non_striker_id is not None
+                else None
+            ),
+            "bowler_id": (
+                str(progress.bowler_id) if progress.bowler_id is not None else None
+            ),
+            "run_rate": progress.run_rate,
+        },
     }
 
 

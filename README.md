@@ -2,11 +2,12 @@
 
 A live T20 cricket match centre built for **India AI Open Round 2 — Full Stack Developer (Build)**.
 
-> **Current status: Phases 0, 1, 2 and 3 complete.** Accounts, server-side
+> **Current status: Phases 0, 1, 2, 3 and 3.1 complete.** Accounts, server-side
 > roles, the isolated Docker stack, the T20 cricket scoring engine, persisted
 > match/ball history APIs, the autonomous `demo` simulator, the transactional
-> outbox publisher worker, Redis Pub/Sub per-match fan-out and the `/ws`
-> WebSocket live feed are live against real FastAPI, PostgreSQL and Redis
+> outbox publisher worker, Redis Pub/Sub per-match fan-out, the `/ws`
+> WebSocket live feed and the React live match centre (replay-safe
+> reconnect/gap recovery) are live against real FastAPI, PostgreSQL and Redis
 > services. Predictions, moderated chat and grounded AI arrive in later phases
 > and require explicit developer approval before work starts. See
 > [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) for the phase-by-phase
@@ -14,7 +15,7 @@ A live T20 cricket match centre built for **India AI Open Round 2 — Full Stack
 
 ## What works today
 
-| Area | Delivery through Phase 3 |
+| Area | Delivery through Phase 3.1 |
 |---|---|
 | API | `GET /api/health` returns exactly `{"status":"ok"}`. Readiness at `/api/health/ready` probes PostgreSQL and Redis. |
 | Accounts | Signup, login, `GET /api/auth/me` and logout with JWT (`HS256`) and Argon2id password hashing. |
@@ -23,19 +24,20 @@ A live T20 cricket match centre built for **India AI Open Round 2 — Full Stack
 | Autonomous simulator | Dedicated `simulator` worker persists deliveries for match id `demo` every ~2.5s (≤3s) using two 11-player fictional teams, independent of browser connections. Redis leader lease + fence with a PostgreSQL fencing token guarantees a single writer; restarts resume from persisted state and keep the global `seq` increasing. |
 | Read APIs | `GET /api/matches` lists persisted matches with team scores; `GET /api/matches/:id`; `GET /api/matches/:id/balls?since=N` returns every persisted ball after `since` in ascending `seq` (no page limit); `GET /api/matches/:id/scorecard` and `/stats` replay persisted balls. Admin-only `POST /api/matches/:id/simulate` persists 1–20 deliveries. |
 | Persistence | PostgreSQL source of truth with Alembic migration `0002_cricket` (`matches`, `match_cycles`, `teams`, `players`, `innings`, `balls`, transactional `outbox_events`). Schema reference: [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md). |
-| Realtime | Dedicated `outbox` worker drains unpublished outbox rows per match in insertion order (transaction advisory lock + `FOR UPDATE` batches), publishes JSON to Redis Pub/Sub, marks `published_at` atomically after publish (at-least-once) and heartbeats `krikbuzz:outbox:heartbeat`. `WS /ws?matchId=<id>&since=<seq>` confirms the live channel, replays persisted ball events after `since`, drains buffered live events skipping `seq <= lastSeq`, validates optional JWT/revocation/DB-active-user tokens, and closes with explicit codes (`4400`, `4401`, `4404`, `1013`, `1011`). Nginx proxies `/ws` with Upgrade headers. |
+| Realtime | Dedicated `outbox` worker drains unpublished outbox rows per match in insertion order (transaction advisory lock + `FOR UPDATE` batches), publishes JSON to Redis Pub/Sub, marks `published_at` atomically after publish (at-least-once) and heartbeats `krikbuzz:outbox:heartbeat`. `WS /ws?matchId=<id>&since=<seq>` confirms the live channel, replays persisted ball events after `since`, drains buffered live events skipping `seq <= lastSeq`, validates optional JWT/revocation/DB-active-user tokens, and closes with explicit codes (`4400`, `4401`, `4404`, `1013`, `1011`). Opt-in `ready=1` adds a `stream_ready` marker after replay; ball payloads include authoritative `innings_state`. Nginx proxies `/ws` with Upgrade headers. |
+| Live match centre | `/matches/:matchId` React page: bounded initial sync (detail + latest-delivery window + replayed scorecard), WebSocket feed with exponential-backoff reconnect and jitter, duplicate suppression, sequence-gap detection with buffered live events and PostgreSQL replay recovery, stale-scorecard guards, live scoreboard (score, overs, run rate, batters, bowler, current over, last delivery), ball-by-ball feed and recent-deliveries strip. Only authoritative backend state is displayed; no cricket scoring runs in the browser. |
 | Admin | Environment-driven `scripts/seed_admin.py`, admin-only `GET /api/admin/overview` with live account totals and admin-only match simulation. |
-| Frontend | Responsive dark broadcast theme with landing page bound to real `/api/matches` (match cards now receive live simulated scores), login/signup forms, session persistence, route guards and protected admin console. |
+| Frontend | Responsive dark broadcast theme with landing page bound to real `/api/matches`, the live match centre above, login/signup forms, session persistence, route guards and protected admin console. |
 | Docker | Isolated Compose project named `krikbuzz-live` with six default services (`db`, `redis`, `backend`, `frontend`, `simulator`, `outbox`), dedicated network, volumes and host ports. |
+| Load probe | `scripts/websocket_load_test.py` opens N concurrent `/ws` clients, verifies every persisted delivery against REST ground truth, and reports missing/duplicate/out-of-order counts with p50/p95/max persistence-to-client latency. |
 
 `GET /api/matches` returns `[]` only when the database has no persisted matches
 (for example a fresh database queried without the simulator). The default Docker
 stack starts the simulator automatically, which idempotently initializes `demo`,
 so the landing page shows real persisted scores — never fabricated data.
 Outbox rows are published to Redis by the `outbox` worker and streamed over
-`/ws`; the existing frontend SPA still reads matches via REST (live WebSocket UI
-consumption comes with later feature phases), and predictions, leaderboard, chat
-and AI are not built yet.
+`/ws`; the match centre consumes that feed with replay-safe recovery, while
+predictions, leaderboard, chat and AI are not built yet.
 
 ## Stack
 
@@ -71,17 +73,19 @@ frontend/
   src/
     app/            route table and Query client
     components/     layout, auth, matches, UI primitives
-    hooks/          session sync, matches, logout, page title
+    hooks/          session sync, matches, live WebSocket + replay controllers
     layouts/        app and auth shells
-    pages/          landing, login, signup, admin, not found
-    services/       typed API clients
+    pages/          landing, match centre, login, signup, admin, not found
+    services/       typed API clients + live event parser
     store/          Zustand auth store
-    types/          shared API types
+    types/          shared API and realtime types
   nginx.conf        production edge config (SPA fallback + proxy + headers)
 scripts/
   seed_admin.py     environment-driven administrator bootstrap
+  websocket_load_test.py  concurrent WS load + persistence-to-client latency probe
 docs/
   DATABASE_SCHEMA.md  implemented Phase 2 tables, constraints, event types, replay
+  PHASE31_TEST_REPORT.md  measured Phase 3.1 test and load results
 docker-compose.yml  isolated local stack (db, redis, backend, frontend, simulator, outbox)
 Dockerfile.backend  backend/simulator/outbox image (Alembic upgrade on API entrypoint)
 .env.example        environment template (copy to .env, never commit .env)
@@ -128,11 +132,14 @@ keys. `ai-worker` remains a `workers`-profile placeholder for a later phase.
 3. Open:
 
    - Web app: <http://localhost:5173> — shows the live `demo` match scores.
+   - Match centre: <http://localhost:5173/matches/demo> — live scoreboard,
+     ball-by-ball feed and reconnect/gap-recovery status.
    - API health: <http://localhost:8000/api/health> → `{"status":"ok"}`
    - Match list: <http://localhost:8000/api/matches>
    - Ball history: <http://localhost:8000/api/matches/demo/balls?since=0>
    - Scorecard: <http://localhost:8000/api/matches/demo/scorecard>
    - Live WebSocket (through Nginx): `ws://localhost:5173/ws?matchId=demo&since=0`
+     (add `ready=1` for the `stream_ready` marker)
    - Readiness: <http://localhost:8000/api/health/ready> → database + Redis checks
    - OpenAPI docs: <http://localhost:8000/docs>
 
@@ -336,14 +343,21 @@ npm run typecheck
 npm run lint
 npm test -- --run
 npm run build
+
+# 50-client WebSocket load/latency probe against the running Docker stack
+cd ..
+.\backend\.venv\Scripts\python.exe .\scripts\websocket_load_test.py `
+  --clients 50 --rewind 40 --duration 75 --json-out "$env:TEMP\krikbuzz-load.json"
 ```
 
-### Verified results (2026-12-21, through Phase 3)
+The probe exits non-zero on any missing delivery, duplicate, out-of-order frame,
+disconnect, malformed frame, clock-skewed sample or sub-second latency miss, and
+prints p50/p95/max persistence-to-client latency.
 
-- **Backend:** **151 passed** tests against real PostgreSQL 16 and Redis 7
-  (64 deterministic scoring-engine tests, 13 persistence/API integration tests,
-  11 simulator lease/fencing/restart/full-cycle tests, 16 Phase 3 outbox/WebSocket
-  integration tests and the 47 existing auth/health tests). Tests include an
+### Verified results (2026-12-21, through Phase 3.1)
+
+- **Backend:** **153 passed** tests against real PostgreSQL 16 and Redis 7
+  (the 151 Phase 1–3 tests plus Phase 3.1 coverage). Tests include an
   independent replay implementation (`tests/cricket_reference.py`, no engine
   imports) that recomputes scorecards from persisted balls and asserts exact
   agreement with projections and API responses. Phase 3 tests cover ordered
@@ -351,40 +365,58 @@ npm run build
   publishers, heartbeat/shutdown, real Uvicorn WebSocket replay/live delivery,
   replay-vs-live race (80 persisted + 20 concurrent deliveries contiguous),
   duplicate/malformed suppression, token validation/revocation, overflow close
-  codes, shared hub fan-out and two-hub delivery. Ruff check, Ruff format check
-  on Phase 2/3 files, and mypy (50 source files) are clean.
-- **Frontend:** unchanged Phase 1 SPA; TypeScript typecheck and ESLint clean;
-  **11 passed** tests across 3 files (Vitest 5.1.2); production Vite build
-  succeeds (125 modules). Live `/api/matches` data is served through Nginx on
-  port 5173.
-- **Docker/live stack:** rebuilt backend/simulator/outbox images; all six
-  services (`db`, `redis`, `backend`, `frontend`, `simulator`, `outbox`) report
-  `healthy`. The outbox worker immediately drained the persisted backlog in
-  200-event batches (1,349 events during startup logs) and kept up with live
-  balls; a DB snapshot showed 1,355/1,355 rows published (1,320 balls), and a
-  later snapshot 1,385/1,385 (1,346 balls), with 0 published-before-unpublished
-  inversions. Through Nginx (`ws://localhost:5173/ws?matchId=demo&since=…`),
-  replay returned exact stored outbox ball payloads in seq order and live
-  simulator balls followed contiguously; a fresh `since=0` connection replayed
-  from seq 1. Logs contain no credentials or connection URLs.
+  codes, shared hub fan-out and two-hub delivery. Phase 3.1 adds the
+  `stream_ready` marker/legacy wire format and a live Redis outage test (socket
+  `1011`, fail-closed new connections, persisted deliveries during the outage,
+  ordered replay without duplicates, correct DB projections). Ruff check, Ruff
+  format check, and mypy (50 source files) are clean.
+- **Frontend:** live match centre with real WebSocket consumption; TypeScript
+  typecheck and ESLint clean; **41 passed** tests across 8 files (Vitest
+  5.1.2); production Vite build succeeds (136 modules). Tests cover frame
+  parsing, replay controller dedupe/gap/buffering/retry/`stream_ready`,
+  permanent-error pause and resync, backoff and jitter, bounded initial sync,
+  live scoreboard updates, never-live on close/reconnect, stale-scorecard
+  guards, invalid-frame resync and the not-found state.
+- **50-client load probe** (`scripts/websocket_load_test.py`, 75 s, 40-ball
+  rewind, Docker API through Nginx): 50/50 clients connected and ready, 70
+  persisted deliveries in ground truth, 3,550 ball frames, **0 missing,
+  0 duplicates, 0 out-of-order, 0 raw gaps, 0 disconnects**; live
+  persistence-to-client latency **p50 0.113 s, p95 0.166 s, max 0.196 s**
+  (every sample ≤ 1 s).
+- **Two API instances** (Docker backend + a second local Uvicorn sharing
+  PostgreSQL/Redis), 50 clients split 25/25 for 60 s: **0 missing, 0
+  duplicates, 0 out-of-order**; p50 0.098 s, p95 0.145 s, max 0.158 s.
+- **Docker/live stack:** rebuilt backend/frontend/simulator/outbox images; all
+  six services (`db`, `redis`, `backend`, `frontend`, `simulator`, `outbox`)
+  report `healthy`. The outbox worker kept up with live balls and the match
+  centre in Chromium showed `Live` with real scoreboard/feed data that updated
+  on new deliveries; restarting the backend container displayed
+  `Reconnecting` (close 1006, sequence frozen) and then automatically returned
+  to `Live` with the missed range applied and no gap alert. Stopping Redis
+  closed the socket `1011` (never falsely live), persisted deliveries during
+  the outage were replayed in order after restart with 0 missing and 0
+  duplicates. Logs contain no credentials or connection URLs.
 - **Full-cycle verification:** tests complete a seeded full T20 cycle (~two
   innings, realistic runs/boundaries/extras/wickets), roll over into cycle 2
   while preserving older history, and verify the global `seq` continues and both
   completed scorecards agree with independent replay.
 
 Detailed evidence, limitations and the phase roadmap are in
-[`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md).
+[`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) and
+[`docs/PHASE31_TEST_REPORT.md`](docs/PHASE31_TEST_REPORT.md).
 
-## Known limitations (through Phase 3)
+## Known limitations (through Phase 3.1)
 
 - **Realtime semantics:** outbox publishing is at-least-once (a crash between
   Redis publish and DB commit may republish a batch); server and clients
   de-duplicate ball events by `seq`, so duplicates are expected and harmless.
   Lifecycle events carry no `seq` and are live-only (not replayed after
-  reconnect). If Redis Pub/Sub fails, open sockets close (`1011`) and clients
-  reconnect with `since`; there is no automatic server-side resume. There is no
-  WebSocket connection rate limit or load/chaos test yet, and the existing
-  frontend SPA still consumes REST rather than `/ws`.
+  reconnect); the match centre reconciles via the scorecard instead. If Redis
+  Pub/Sub fails, open sockets close (`1011`) and clients reconnect with
+  `since` using exponential backoff with jitter; there is no automatic
+  server-side resume. There is no WebSocket connection rate limit yet. Load
+  was measured from one host over loopback (50 clients), not WAN or 100k-user
+  scale.
 - **Simplified cricket model:** no free hits, DLS, Super Over, substitutions,
   retired hurt, obstruction/timed-out or overthrows beyond explicit extras;
   non-run-out dismissals are accepted only on legal deliveries; wide/no-ball
@@ -394,9 +426,9 @@ Detailed evidence, limitations and the phase roadmap are in
   on restart, but the RNG stream is not persisted. Delivery cadence assumes a
   healthy local stack; stopping the simulator or losing infrastructure pauses
   writes (no backfill), and the next delivery continues at the next `seq`.
-- **No dedicated scorecard UI yet:** the existing landing page renders live
-  match cards from `/api/matches`; scorecard/stats/ball APIs and `/ws` exist but
-  do not have dedicated frontend screens (out of Phase 2/3 scope).
+- **Match centre scope:** the page shows the live/latest innings with a bounded
+  delivery window (60 fetched, 200 rendered) and one scorecard view; there is
+  no full-history browser, per-over pagination UI or stats page yet.
 - **Replay per request:** `/scorecard` and `/stats` replay all persisted balls
   for the selected cycle on each request; adequate at T20/demo scale, not tuned
   for very long histories or 100k-user production load yet. WebSocket replay

@@ -6,6 +6,7 @@ import { AuthLayout } from "../layouts/AuthLayout";
 import { AdminPage } from "../pages/AdminPage";
 import { LandingPage } from "../pages/LandingPage";
 import { LoginPage } from "../pages/LoginPage";
+import { MatchCentrePage } from "../pages/MatchCentrePage";
 import { NotFoundPage } from "../pages/NotFoundPage";
 import { SignupPage } from "../pages/SignupPage";
 
@@ -14,6 +15,7 @@ export function AppRoutes() {
     <Routes>
       <Route element={<AppLayout />}>
         <Route index element={<LandingPage />} />
+        <Route path="matches/:matchId" element={<MatchCentrePage />} />
         <Route path="admin" element={<RequireAdmin />}>
           <Route index element={<AdminPage />} />
         </Route>

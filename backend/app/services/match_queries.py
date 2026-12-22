@@ -256,8 +256,12 @@ async def get_match_detail(session: AsyncSession, match_id: str) -> MatchDetail:
                     result_summary=innings.result_summary,
                 )
             )
+    last_seq = await session.scalar(
+        select(func.max(Ball.seq)).where(Ball.match_id == match_id)
+    )
     return MatchDetail(
         **item.model_dump(),
+        last_seq=int(last_seq) if last_seq is not None else None,
         cycle_id=cycle.id if cycle else None,
         cycle_number=cycle.cycle_number if cycle else None,
         cycle_status=cycle.status if cycle else None,

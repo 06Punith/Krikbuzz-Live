@@ -1,11 +1,14 @@
 # Krikbuzz Live — Architecture
 
-> Status: **Phases 0–3 complete** (Phase 4 and later await explicit developer
+> Status: **Phases 0–3.1 complete** (Phase 4 and later await explicit developer
 > approval). Accounts, cricket scoring engine, PostgreSQL model, read APIs,
 > autonomous `demo` simulator, transactional outbox publisher, Redis Pub/Sub
-> fan-out and `/ws` WebSocket feed are implemented and verified. Sections marked
+> fan-out, `/ws` WebSocket feed and the React live match centre with replay-safe
+> reconnect/gap recovery are implemented and verified. Sections marked
 > _(planned)_ describe design for later phases and are not claimed as built.
-> See `IMPLEMENTATION_STATUS.md` for evidence and phase gates, and
+> See `IMPLEMENTATION_STATUS.md` for evidence and phase gates,
+> [`docs/PHASE31_TEST_REPORT.md`](docs/PHASE31_TEST_REPORT.md) for measured
+> load/latency results, and
 > [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md) for the implemented
 > schema.
 
@@ -116,11 +119,11 @@ backend/
   tests/              integration-first Pytest suite + independent reference replay
 frontend/
   src/{app,components,pages,layouts,hooks,services,store,types,utils,styles}
-scripts/              seed_admin.py, websocket_load_test.py (planned Phase 7)
+scripts/              seed_admin.py, websocket_load_test.py
 docs/                 DATABASE_SCHEMA.md and later protocol/report notes
 ```
 
-## 4. Current implementation (through Phase 3)
+## 4. Current implementation (through Phase 3.1)
 
 ### Phase 1 — foundation and accounts
 
@@ -263,6 +266,52 @@ docs/                 DATABASE_SCHEMA.md and later protocol/report notes
   so environments sharing a Redis server can isolate channels (tests use
   `krikbuzz-test:match`).
 
+### Phase 3.1 — frontend live match centre and realtime hardening
+
+- **Backend additions (backward compatible):**
+  - ball outbox payloads include `innings_state` (`striker_id`,
+    `non_striker_id`, `bowler_id`, `run_rate`) from the authoritative
+    post-delivery projection;
+  - `GET /api/matches/{id}` includes `last_seq` (max persisted ball seq for the
+    match across cycles) for bounded initial sync;
+  - `/ws` accepts opt-in `ready=1` and, after the confirmed subscription and
+    PostgreSQL replay, sends
+    `{"type":"stream_ready","match_id":…,"since":…,"last_seq":…}` before
+    draining buffered live events. Absent/`0` keeps the Phase 3 wire format;
+    other values close `4400`.
+- **Frontend data flow** (`frontend/src`):
+  - `services/liveEvents.ts` validates every frame (shape, types, match scope)
+    and builds the same-origin `ws(s)` URL with `ready=1`.
+  - `services/liveReplay.ts` (`MatchReplayController`) owns the applied
+    sequence. Duplicates (`seq <= last`) are dropped; a gap or a
+    `stream_ready` head beyond the applied sequence buffers live frames and runs
+    exactly one REST recovery (`/balls?since=lastApplied`), applying persisted
+    balls ascending, then draining the buffer without duplicates and repeating
+    if another gap appears. Failures retry with backoff, are reported, and are
+    aborted on dispose.
+  - `hooks/useMatchWebSocket.ts` reconnects with exponential backoff
+    (500 ms base, 10 s cap) plus 50–100 % jitter, stops on
+    `4400/4401/4404`, exposes `connecting/syncing/live/reconnecting/unavailable`
+    and cleans up socket + timers on unmount. `live` is only claimed after
+    `stream_ready`.
+  - `hooks/useLiveMatch.ts` performs the initial sync (detail → bounded
+    latest-delivery window → scorecard), chooses the WS cursor (window head,
+    lowered to the scorecard's innings sequence when older), merges events by
+    `seq`, applies authoritative score/innings state, and refreshes the
+    scorecard on lifecycle/innings/cycle/recovery with a monotonic
+    latest-applied guard against stale responses.
+  - Components: `LiveConnectionIndicator`, `LiveScoreboard`, `BallByBallFeed`,
+    `RecentDeliveries`; page `MatchCentrePage` at `/matches/:matchId`.
+  - Memory is bounded: 60 deliveries fetched initially, at most 200 kept for
+    the feed/DOM; full history stays on the server behind the replay endpoint.
+- **Measured verification:** 50 concurrent clients against the Docker stack for
+  75 s: 0 missing, 0 duplicate, 0 out-of-order deliveries, 0 disconnects;
+  persistence-to-client p50 0.113 s / p95 0.166 s / max 0.196 s. Two API
+  instances split 25/25 clients with the same zero-loss result (p95 0.145 s).
+  Redis stop/restart interrupted sockets with `1011`, persisted deliveries
+  during the outage were replayed in order after reconnect with 0 missing and
+  0 duplicates. Full numbers: [`docs/PHASE31_TEST_REPORT.md`](docs/PHASE31_TEST_REPORT.md).
+
 ### Not yet implemented
 
 Predictions and leaderboard, moderated chat, grounded AI commentary/Ask-the-Match/
@@ -387,6 +436,10 @@ sequenceDiagram
 
 - Path `WS /ws?matchId=<id>&since=<seq>` (outside `/api`, proxied by Nginx);
   `since` optional default `0`; `matchId` safe alphabet `[A-Za-z0-9_-]{1,64}`.
+- Optional `ready=1` opts into a `stream_ready` marker emitted after replay;
+  omitted/`0` preserves the original wire format and other values close
+  `4400`. The marker lets clients distinguish "replay finished" from "replay
+  still streaming" without changing ball payloads.
 - Optional `Authorization: Bearer <token>` or `token`/`access_token` query; when
   present the token is verified (JWT, Redis revocation, active DB user) or the
   socket closes `4401`; auth infrastructure errors close `1011`. Public live
@@ -395,8 +448,9 @@ sequenceDiagram
   `4404` match not found, `1013` live buffer overflow (retry with `since`),
   `1011` subscription/replay/auth infrastructure failure.
 - Every ball delivery is the stored outbox payload
-  `{"type":"ball","seq":N,...}`; lifecycle payloads are the stored JSON objects
-  with `type`/`match_id` etc.
+  `{"type":"ball","seq":N,...}` (including authoritative `score` and, for newer
+  rows, `innings_state`); lifecycle payloads are the stored JSON objects with
+  `type`/`match_id` etc.
 - Verified with a real Uvicorn server and `websockets` client: replay order,
   live delivery through Nginx, replay/live race with 80 historical + 20
   concurrent deliveries (contiguous 1..100), duplicate/malformed suppression,
@@ -672,21 +726,20 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
   development database data. WebSocket tests run a real Uvicorn server on an
   ephemeral localhost port with the `websockets` client.
 
-## 18. Verification summary (Phase 3)
+## 18. Verification summary (Phase 3.1)
 
-- Backend suite: **151 passed** (135 prior + 16 Phase 3) against real PostgreSQL
-  16 and Redis 7; Ruff check/format clean; mypy clean in 50 source files.
-- New tests: `tests/test_outbox.py` (6; ordered atomic batches, failure rollback
-  and at-least-once retry, concurrent publishers, heartbeat/stop) and
-  `tests/test_realtime_ws.py` (10; real Uvicorn + `websockets` replay/live race,
-  dedupe, auth/close codes, overflow, hub fan-out/cleanup, two hubs).
-- Frontend unchanged: lint/typecheck clean, 11 tests pass, production build
+- Backend suite: **153 passed** against real PostgreSQL 16 and Redis 7; Ruff
+  check/format clean; mypy clean in 50 source files.
+- Frontend: typecheck/lint clean; **41 passed** in 8 files; production build
   succeeds.
-- Docker live check: six healthy services; persisted outbox backlog drained and
-  live events published in order; Nginx `/ws` replay matched exact stored outbox
-  payloads then received contiguous live balls; DB showed 0 unpublished rows and
-  0 published-before-unpublished inversions; logs scanned clean for secrets.
-- Honest limitations: at-least-once duplicates possible; lifecycle events live
-  only (not replayed); no WebSocket auto-resume on Redis loss (client reconnects
-  with `since`); no WS rate limiting/load tests yet; frontend does not consume
-  `/ws` yet. See `IMPLEMENTATION_STATUS.md` for the full list.
+- 50-client load probe against the Docker stack (75 s): 0 missing, 0
+  duplicates, 0 out-of-order, 0 disconnects; live latency p50 0.113 s, p95
+  0.166 s, max 0.196 s (all ≤ 1 s). Two API instances split 25/25: same
+  zero-loss result, p95 0.145 s.
+- Live Redis outage: sockets interrupted with `1011` (never falsely live),
+  persisted outage deliveries replayed in order on reconnect with 0 missing
+  and 0 duplicates. Backend restart in the browser: `Reconnecting` → automatic
+  `Live` with replay and no gap alert.
+- Honest limitations: loopback load from one host, latency depends on clock
+  agreement, lifecycle events remain live-only, no WS rate limiting. See
+  `IMPLEMENTATION_STATUS.md` and `docs/PHASE31_TEST_REPORT.md`.

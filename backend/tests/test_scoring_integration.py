@@ -392,6 +392,12 @@ async def test_record_delivery_is_atomic_with_projection_and_outbox() -> None:
         "legal_balls": 1,
         "overs": "0.1",
     }
+    assert ball_event.payload["innings_state"] == {
+        "striker_id": str(first_players[0].id),
+        "non_striker_id": str(first_players[1].id),
+        "bowler_id": str(ball.bowler_id),
+        "run_rate": pytest.approx(24.0),
+    }
 
     # A failed transaction must not leave a ball, outbox event or projection
     # change behind.
@@ -987,6 +993,7 @@ async def test_all_balls_api_returns_full_history_and_match_views(
     assert detail_response.status_code == 200
     detail = detail_response.json()
     assert detail["id"] == "demo"
+    assert detail["last_seq"] == 75
     assert detail["cycle_number"] == 1
     assert detail["cycle_status"] == "live"
     assert detail["cycle_result_summary"] is None

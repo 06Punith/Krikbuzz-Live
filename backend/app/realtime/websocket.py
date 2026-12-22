@@ -147,6 +147,15 @@ def _parse_since(raw: str | None) -> int | None:
     return value
 
 
+def _parse_ready(raw: str | None) -> bool | None:
+    """Opt-in ``stream_ready`` marker; absent means the Phase 3 wire format."""
+    if raw is None or raw == "0":
+        return False
+    if raw == "1":
+        return True
+    return None
+
+
 async def _next_live_event(
     subscriber: Subscriber,
     disconnected: asyncio.Event,
@@ -202,9 +211,15 @@ async def match_live_feed(websocket: WebSocket) -> None:
 
     match_id = websocket.query_params.get("matchId")
     since = _parse_since(websocket.query_params.get("since"))
-    if match_id is None or not _MATCH_ID_RE.fullmatch(match_id) or since is None:
+    ready = _parse_ready(websocket.query_params.get("ready"))
+    if (
+        match_id is None
+        or not _MATCH_ID_RE.fullmatch(match_id)
+        or since is None
+        or ready is None
+    ):
         await _safe_close(
-            websocket, CLOSE_POLICY_VIOLATION, "matchId or since is invalid"
+            websocket, CLOSE_POLICY_VIOLATION, "matchId, since or ready is invalid"
         )
         return
 
@@ -271,6 +286,19 @@ async def match_live_feed(websocket: WebSocket) -> None:
             seq = replayed_event.get("seq")
             if isinstance(seq, int) and not isinstance(seq, bool) and seq > last_seq:
                 last_seq = seq
+
+        if ready:
+            # Subscription is confirmed and replay is complete. Clients that
+            # opt in wait for this marker before claiming the feed is live;
+            # older clients never receive an extra frame.
+            await websocket.send_json(
+                {
+                    "type": "stream_ready",
+                    "match_id": match_id,
+                    "since": since,
+                    "last_seq": last_seq,
+                }
+            )
 
         # The queue already holds events received during replay; process them in
         # order and then continue live. Replayed duplicates have seq <= last_seq.

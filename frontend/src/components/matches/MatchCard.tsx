@@ -1,6 +1,8 @@
+import { Link } from "react-router-dom";
+
 import type { MatchSummary } from "../../types/api";
 import { Badge, Card } from "../ui/Card";
-import { BallIcon } from "../ui/icons";
+import { ArrowRightIcon, BallIcon } from "../ui/icons";
 
 export function MatchCard({ match }: { match: MatchSummary }) {
   const isLive = match.status === "live";
@@ -82,6 +84,14 @@ export function MatchCard({ match }: { match: MatchSummary }) {
           </span>
         )}
       </div>
+
+      <Link
+        to={`/matches/${encodeURIComponent(match.id)}`}
+        className="relative mt-4 inline-flex items-center gap-1.5 text-sm font-semibold text-buzz-300 transition-colors hover:text-buzz-200"
+      >
+        Open match centre
+        <ArrowRightIcon className="size-4" />
+      </Link>
     </Card>
   );
 }

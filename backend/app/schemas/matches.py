@@ -46,6 +46,7 @@ class InningsBrief(BaseModel):
 
 
 class MatchDetail(MatchListItem):
+    last_seq: int | None = None
     cycle_id: uuid.UUID | None
     cycle_number: int | None
     cycle_status: str | None

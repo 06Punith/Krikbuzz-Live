@@ -1,0 +1,124 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  buildMatchWebSocketUrl,
+  parseMatchRealtimeEvent,
+} from "../services/liveEvents";
+import {
+  initialBalls,
+  makeBallEvent,
+  makeScorecard,
+  streamReady,
+} from "./liveFixtures";
+
+describe("parseMatchRealtimeEvent", () => {
+  it("parses a valid ball event including optional innings_state", () => {
+    const event = makeBallEvent(7);
+    const parsed = parseMatchRealtimeEvent(JSON.stringify(event), "demo");
+    expect(parsed).toEqual(event);
+    const raw = JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
+    expect(raw.type).toBe("ball");
+  });
+
+  it("tolerates older outbox payloads without innings_state", () => {
+    const event = JSON.parse(
+      JSON.stringify(makeBallEvent(7)),
+    ) as Record<string, unknown>;
+    delete event.innings_state;
+    const parsed = parseMatchRealtimeEvent(JSON.stringify(event), "demo");
+    expect(parsed?.type).toBe("ball");
+    if (parsed?.type === "ball") {
+      expect(parsed.innings_state).toBeUndefined();
+    }
+  });
+
+  it("rejects malformed, cross-match and unknown frames", () => {
+    expect(parseMatchRealtimeEvent("not-json")).toBeNull();
+    expect(parseMatchRealtimeEvent("null")).toBeNull();
+    expect(parseMatchRealtimeEvent(JSON.stringify({ type: "mystery" }))).toBeNull();
+    expect(
+      parseMatchRealtimeEvent(JSON.stringify(makeBallEvent(3)), "other-match"),
+    ).toBeNull();
+    expect(
+      parseMatchRealtimeEvent(
+        JSON.stringify(makeBallEvent(3, { seq: 0 })),
+        "demo",
+      ),
+    ).toBeNull();
+    expect(
+      parseMatchRealtimeEvent(
+        JSON.stringify(makeBallEvent(3, { delivery_type: "" })),
+        "demo",
+      ),
+    ).toBeNull();
+  });
+
+  it("parses stream_ready markers and lifecycle events with match scoping", () => {
+    expect(
+      parseMatchRealtimeEvent(JSON.stringify(streamReady(2, 5)), "demo"),
+    ).toEqual(streamReady(2, 5));
+    expect(
+      parseMatchRealtimeEvent(
+        JSON.stringify(streamReady(2, -1)),
+        "demo",
+      ),
+    ).toBeNull();
+    expect(
+      parseMatchRealtimeEvent(
+        JSON.stringify({
+          type: "innings_completed",
+          match_id: "demo",
+          cycle_id: "cycle-1",
+          innings_number: 1,
+          result_summary: "Mumbai Mavericks 142/10 (14.2 overs)",
+        }),
+        "demo",
+      ),
+    ).toEqual({
+      type: "innings_completed",
+      match_id: "demo",
+      cycle_id: "cycle-1",
+      innings_number: 1,
+      result_summary: "Mumbai Mavericks 142/10 (14.2 overs)",
+    });
+    expect(
+      parseMatchRealtimeEvent(
+        JSON.stringify({
+          type: "cycle_completed",
+          match_id: "other",
+        }),
+        "demo",
+      ),
+    ).toBeNull();
+  });
+});
+
+describe("buildMatchWebSocketUrl", () => {
+  it("builds the same-origin ws URL with matchId, since and ready marker", () => {
+    const url = new URL(buildMatchWebSocketUrl("demo", 42));
+    expect(url.protocol).toBe("ws:");
+    expect(url.pathname).toBe("/ws");
+    expect(url.searchParams.get("matchId")).toBe("demo");
+    expect(url.searchParams.get("since")).toBe("42");
+    expect(url.searchParams.get("ready")).toBe("1");
+  });
+
+  it("supports omitting ready and clamps invalid since to zero", () => {
+    const legacy = new URL(
+      buildMatchWebSocketUrl("demo", 5, { ready: false }),
+    );
+    expect(legacy.searchParams.has("ready")).toBe(false);
+    expect(legacy.searchParams.get("since")).toBe("5");
+
+    const unsafe = new URL(buildMatchWebSocketUrl("demo", -10));
+    expect(unsafe.searchParams.get("since")).toBe("0");
+  });
+});
+
+describe("fixtures sanity", () => {
+  it("keeps the default scorecard aligned with initial balls", () => {
+    const card = makeScorecard();
+    expect(card.innings[0]?.last_seq).toBe(2);
+    expect(initialBalls().map((ball) => ball.seq)).toEqual([1, 2]);
+  });
+});

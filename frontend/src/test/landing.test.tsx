@@ -88,6 +88,9 @@ describe("Landing page", () => {
     expect(card).not.toBeNull();
     expect(within(card as HTMLElement).getByText("Simulated")).toBeInTheDocument();
     expect(within(card as HTMLElement).getByText("Live")).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: /open match centre/i }),
+    ).toHaveAttribute("href", "/matches/demo");
   });
 
   it("shows a retryable error state when the API is unreachable", async () => {

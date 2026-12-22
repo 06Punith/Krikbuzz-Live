@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -14,6 +15,7 @@ import uvicorn
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -22,7 +24,8 @@ from app.core.security import decode_access_token
 from app.db.redis import get_redis
 from app.db.session import get_session_factory
 from app.main import app
-from app.models.scoring import OutboxEvent
+from app.models.match import Team
+from app.models.scoring import Ball, Innings, OutboxEvent
 from app.realtime import websocket as websocket_routes
 from app.realtime.channels import match_channel
 from app.realtime.hub import RealtimeHub
@@ -39,6 +42,7 @@ from app.services.auth_service import issue_access_token, revoke_token
 from app.services.cricket_engine import DeliverySpec
 from app.simulator.demo_data import DEMO_MATCH_ID
 from tests.cricket_helpers import deliver, deliver_sequence, initialize_demo
+from tests.cricket_reference import replay_innings_reference
 from tests.helpers import create_user_direct
 
 
@@ -220,6 +224,10 @@ async def test_ws_rejects_invalid_params_and_unknown_match(ws_base_url: str) -> 
     )
     await _expect_close(
         _url(ws_base_url, matchId=DEMO_MATCH_ID, since=2**63),
+        CLOSE_POLICY_VIOLATION,
+    )
+    await _expect_close(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, ready="yes"),
         CLOSE_POLICY_VIOLATION,
     )
     await _expect_close(
@@ -576,6 +584,347 @@ async def test_hub_fans_out_across_two_process_hubs() -> None:
         await first_hub.close()
         await second_hub.close()
     assert await _wait_until(lambda: _numsub_is(channel, 0))
+
+
+async def test_ws_opt_in_stream_ready_marks_end_of_replay(
+    ws_base_url: str,
+) -> None:
+    await initialize_demo()
+    await deliver_sequence([DeliverySpec() for _ in range(3)])
+    await _drain_outbox()
+    persisted = await _outbox_ball_payloads()
+
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=1, ready=1), proxy=None
+    ) as ws:
+        assert await _recv_json(ws) == persisted[2]
+        assert await _recv_json(ws) == persisted[3]
+        assert await _recv_json(ws) == {
+            "type": "stream_ready",
+            "match_id": DEMO_MATCH_ID,
+            "since": 1,
+            "last_seq": 3,
+        }
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), timeout=0.25)
+
+        assert await deliver(DeliverySpec())  # seq 4
+        assert await _drain_outbox() == 1
+        persisted = await _outbox_ball_payloads()
+        assert await _recv_json(ws) == persisted[4]
+
+    # At the head the marker arrives immediately and still precedes live balls.
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=4, ready=1), proxy=None
+    ) as ws:
+        assert await _recv_json(ws) == {
+            "type": "stream_ready",
+            "match_id": DEMO_MATCH_ID,
+            "since": 4,
+            "last_seq": 4,
+        }
+        assert await deliver(DeliverySpec())  # seq 5
+        assert await _drain_outbox() == 1
+        persisted = await _outbox_ball_payloads()
+        assert await _recv_json(ws) == persisted[5]
+
+    # Phase 3 wire format without ready=1 receives no extra marker frame.
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=4), proxy=None
+    ) as ws:
+        assert await _recv_json(ws) == persisted[5]
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), timeout=0.25)
+
+
+class _RedisProxy:
+    """Controllable TCP proxy in front of the real test Redis server."""
+
+    def __init__(self, upstream_host: str, upstream_port: int) -> None:
+        self.upstream_host = upstream_host
+        self.upstream_port = upstream_port
+        self.available = True
+        self.port: int | None = None
+        self._server: asyncio.AbstractServer | None = None
+        self._pairs: set[tuple[asyncio.StreamWriter, asyncio.StreamWriter]] = set()
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(
+            self._handle, "127.0.0.1", 0, limit=2**20
+        )
+        self.port = self._server.sockets[0].getsockname()[1]
+
+    async def _handle(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        if not self.available:
+            writer.close()
+            return
+        try:
+            up_reader, up_writer = await asyncio.open_connection(
+                self.upstream_host, self.upstream_port
+            )
+        except OSError:
+            writer.close()
+            return
+        if not self.available:
+            up_writer.close()
+            writer.close()
+            return
+        pair = (writer, up_writer)
+        self._pairs.add(pair)
+
+        async def pipe(
+            source: asyncio.StreamReader, target: asyncio.StreamWriter
+        ) -> None:
+            try:
+                while True:
+                    chunk = await source.read(65536)
+                    if not chunk:
+                        break
+                    target.write(chunk)
+                    await target.drain()
+            except (ConnectionError, OSError, asyncio.CancelledError):
+                pass
+            finally:
+                try:
+                    target.close()
+                except Exception:
+                    pass
+
+        try:
+            await asyncio.gather(
+                pipe(reader, up_writer),
+                pipe(up_reader, writer),
+                return_exceptions=True,
+            )
+        finally:
+            self._pairs.discard(pair)
+            for stream_writer in (writer, up_writer):
+                try:
+                    stream_writer.close()
+                except Exception:
+                    pass
+
+    async def outage(self) -> None:
+        self.available = False
+        pairs = list(self._pairs)
+        self._pairs.clear()
+        for pair in pairs:
+            for stream_writer in pair:
+                stream_writer.close()
+        await asyncio.sleep(0.05)
+
+    def restore(self) -> None:
+        self.available = True
+
+    async def close(self) -> None:
+        self.available = False
+        pairs = list(self._pairs)
+        self._pairs.clear()
+        for pair in pairs:
+            for stream_writer in pair:
+                stream_writer.close()
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+
+def _redis_upstream() -> tuple[str, int]:
+    raw = os.environ.get("TEST_REDIS_URL", "redis://localhost:56379/15")
+    parsed = urllib.parse.urlparse(raw)
+    return parsed.hostname or "127.0.0.1", parsed.port or 6379
+
+
+async def test_redis_outage_interrupts_ws_then_reconnect_replays_without_gaps(
+    ws_base_url: str,
+) -> None:
+    await initialize_demo()
+    first = await deliver(DeliverySpec(batter_runs=4))
+    second = await deliver(DeliverySpec(batter_runs=1))
+    assert (first.seq, second.seq) == (1, 2)
+
+    host, port = _redis_upstream()
+    proxy = _RedisProxy(host, port)
+    await proxy.start()
+    assert proxy.port is not None
+    proxied_redis = Redis.from_url(
+        f"redis://127.0.0.1:{proxy.port}/15",
+        encoding="utf-8",
+        decode_responses=True,
+        socket_connect_timeout=1,
+        socket_timeout=2,
+    )
+    hub = _new_hub(proxied_redis)
+    publisher = OutboxPublisher(
+        session_factory=get_session_factory(),
+        redis=proxied_redis,
+        settings=get_settings().model_copy(update={"outbox_batch_size": 500}),
+    )
+    original_hub = app.state.realtime_hub
+    app.state.realtime_hub = hub
+    live_seen: list[int] = []
+    replayed_live: list[int] = []
+    try:
+        # Drain initial lifecycle + balls 1-2 into Redis through the proxy.
+        while await publisher.publish_one_batch():
+            pass
+
+        async with connect(
+            _url(
+                ws_base_url,
+                matchId=DEMO_MATCH_ID,
+                since=2,
+                ready=1,
+            ),
+            proxy=None,
+        ) as ws:
+            assert await _recv_json(ws) == {
+                "type": "stream_ready",
+                "match_id": DEMO_MATCH_ID,
+                "since": 2,
+                "last_seq": 2,
+            }
+            third = await deliver(DeliverySpec(batter_runs=6))
+            assert third.seq == 3
+            assert await publisher.publish_one_batch() == 1
+            third_payload = (await _outbox_ball_payloads())[3]
+            assert await _recv_json(ws) == third_payload
+            live_seen.append(third_payload["seq"])
+
+            # Redis becomes unavailable: the confirmed live subscription fails
+            # and the open socket is closed with 1011 (never left claiming live).
+            await proxy.outage()
+            with pytest.raises(ConnectionClosed) as excinfo:
+                await asyncio.wait_for(ws.recv(), timeout=4.0)
+            assert excinfo.value.rcvd is not None
+            assert excinfo.value.rcvd.code == CLOSE_INTERNAL_ERROR
+            assert await _wait_until(lambda: hub.active_matches == 0, wait_seconds=3.0)
+
+        # New connections fail closed while Redis is down.
+        await _expect_close(
+            _url(ws_base_url, matchId=DEMO_MATCH_ID, since=3, ready=1),
+            CLOSE_INTERNAL_ERROR,
+        )
+
+        # Deliveries persist to PostgreSQL while Redis is unavailable. The
+        # publisher fails and rolls back its published_at marks.
+        fourth = await deliver(DeliverySpec(batter_runs=2))
+        fifth = await deliver(DeliverySpec(extra_type="wide", extra_runs=1))
+        assert (fourth.seq, fifth.seq) == (4, 5)
+        with pytest.raises(RedisError):
+            await publisher.publish_one_batch()
+        async with get_session_factory()() as session:
+            unpublished = list(
+                await session.scalars(
+                    select(OutboxEvent)
+                    .where(
+                        OutboxEvent.match_id == DEMO_MATCH_ID,
+                        OutboxEvent.event_type == "ball",
+                        OutboxEvent.seq.in_([4, 5]),
+                    )
+                    .order_by(OutboxEvent.seq)
+                )
+            )
+            assert [row.seq for row in unpublished] == [4, 5]
+            assert all(row.published_at is None for row in unpublished)
+
+        # Redis recovers. A client reconnecting with its last applied seq gets
+        # persisted balls 4-5 replayed in order, then resumes live at seq 6.
+        proxy.restore()
+        async with connect(
+            _url(
+                ws_base_url,
+                matchId=DEMO_MATCH_ID,
+                since=3,
+                ready=1,
+            ),
+            proxy=None,
+        ) as ws:
+            persisted = await _outbox_ball_payloads()
+            assert await _recv_json(ws) == persisted[4]
+            assert await _recv_json(ws) == persisted[5]
+            assert await _recv_json(ws) == {
+                "type": "stream_ready",
+                "match_id": DEMO_MATCH_ID,
+                "since": 3,
+                "last_seq": 5,
+            }
+            replayed_live.extend([4, 5])
+
+            # Publishing the outage backlog now reaches the live channel, but
+            # the server suppresses seq <= last_seq as duplicates.
+            assert await publisher.publish_one_batch() == 2
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(ws.recv(), timeout=0.3)
+
+            sixth = await deliver(DeliverySpec(batter_runs=3))
+            assert sixth.seq == 6
+            assert await publisher.publish_one_batch() == 1
+            persisted = await _outbox_ball_payloads()
+            assert await _recv_json(ws) == persisted[6]
+            replayed_live.append(persisted[6]["seq"])
+    finally:
+        proxy.restore()
+        app.state.realtime_hub = original_hub
+        await hub.close()
+        await proxied_redis.aclose()
+        await proxy.close()
+
+    # Combined pre-outage live + post-reconnect replay/live: no loss, no
+    # duplicates, strict ascending order across the outage boundary.
+    assert live_seen + replayed_live == [3, 4, 5, 6]
+
+    async with get_session_factory()() as session:
+        balls = list(
+            await session.scalars(
+                select(Ball).where(Ball.match_id == DEMO_MATCH_ID).order_by(Ball.seq)
+            )
+        )
+        assert [ball.seq for ball in balls] == [1, 2, 3, 4, 5, 6]
+        teams = list(
+            await session.scalars(
+                select(Team)
+                .options(selectinload(Team.players))
+                .where(Team.match_id == DEMO_MATCH_ID)
+                .order_by(Team.display_order)
+            )
+        )
+        innings = await session.scalar(
+            select(Innings).where(
+                Innings.cycle_id == balls[0].cycle_id,
+                Innings.innings_number == 1,
+            )
+        )
+        assert innings is not None
+        reference = replay_innings_reference(
+            innings_number=1,
+            balls=balls,
+            batting_players=teams[0].players,
+            bowling_players=teams[1].players,
+            target=None,
+            status="in_progress",
+        )
+        assert innings.total_runs == reference["total_runs"]
+        assert innings.wickets == reference["wickets"]
+        assert innings.legal_balls == reference["legal_balls"]
+        assert innings.current_striker_id == reference["striker_id"]
+        assert innings.non_striker_id == reference["non_striker_id"]
+        assert innings.current_bowler_id == reference["bowler_id"]
+        outbox_balls = list(
+            await session.scalars(
+                select(OutboxEvent)
+                .where(
+                    OutboxEvent.match_id == DEMO_MATCH_ID,
+                    OutboxEvent.event_type == "ball",
+                )
+                .order_by(OutboxEvent.seq)
+            )
+        )
+        assert [row.seq for row in outbox_balls] == [1, 2, 3, 4, 5, 6]
+        assert all(row.published_at is not None for row in outbox_balls)
 
 
 async def test_hub_overflow_and_subscribe_failure_cleanup() -> None:

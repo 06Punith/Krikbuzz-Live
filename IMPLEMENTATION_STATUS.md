@@ -1,10 +1,10 @@
 # Krikbuzz Live — Implementation Status
 
 Last updated: **2026-12-21**
-Current phase: **Phase 3 complete — awaiting explicit developer approval for Phase 4**
+Current phase: **Phase 3.1 complete in the working tree (pending commit/review)**
 Repository branch: `main` (Phase 1 pushed at `f883598`; Phase 2 pushed at
-`2f6394e`; Phase 3 is committed locally after verification and is not pushed
-until the developer approves; see `git log`).
+`2f6394e`; Phase 3 pushed at `26e8dc2`; Phase 3.1 is uncommitted until its
+verification report is reviewed; see `git log`).
 
 This file is the honest source of truth for what is implemented, how it was
 verified, and what is still missing. Nothing in later phases is started before
@@ -18,6 +18,7 @@ the developer explicitly approves it.
 | **1** | FastAPI foundation, health, auth (signup/login/me/logout), Argon2id + JWT, PostgreSQL-backed server-side roles, Redis rate limiting, admin bootstrap + overview, React/Vite/Tailwind shell, auth pages, protected admin console, Nginx frontend image, tests and Docker full stack | **Complete** |
 | **2** | Cricket engine and T20 match/innings/ball model, deterministic rule correctness, autonomous `demo` simulator with Redis leader lease/fencing, admin-only `POST /api/matches/:id/simulate`, persisted matches + ball history read endpoint | **Complete** |
 | **3** | Transactional outbox publisher worker, Redis Pub/Sub fan-out, WebSocket hub with subscribe → buffer → replay → drain → live ordering and client de-duplication, outbox/worker idempotency tests | **Complete** |
+| **3.1** | Realtime hardening: React live match centre (`useLiveMatch`, `useMatchWebSocket`, `useBallReplay`, scoreboard/feed components), bounded initial sync, reconnect with exponential backoff + jitter, sequence-gap detection and REST replay recovery, `stream_ready` marker, authoritative `innings_state`, Redis interruption recovery verification, 50-client load/latency probe | **Complete in working tree** |
 | **4** | Over predictions (one lock per fan per over), exactly-once over settlement, live leaderboard API + UI, realtime leaderboard refresh | **Not started — needs approval** |
 | **5** | Moderated fan chat (fail-closed moderation), Redis sliding-window chat limiter, grounded AI commentary + Ask the Match + innings summaries with deterministic labelled fallbacks, async AI workers | **Not started — needs approval** |
 | **6** | PWA install/service worker, Web Push (VAPID), voice input and remaining competition bonus UX | **Not started — needs approval** |
@@ -622,6 +623,128 @@ Uvicorn WebSocket server; no mocked database.
   synchronous 1–20 deliveries, localStorage token trade-off, no HTTPS/WSS
   production deployment, no CI or browser E2E suite yet.
 
+## Phase 3.1 — realtime hardening, frontend integration and load testing (working tree)
+
+Approved by the developer as a sub-phase of Phase 3 before Phase 4. Full
+measured evidence: [`docs/PHASE31_TEST_REPORT.md`](docs/PHASE31_TEST_REPORT.md).
+
+### Backward-compatible backend additions
+
+- `backend/app/services/scoring_service.py`: ball outbox payloads now include
+  `innings_state` (`striker_id`, `non_striker_id`, `bowler_id`, `run_rate`) from
+  the authoritative post-delivery projection, so the browser never re-derives
+  strike rotation or bowler changes. Older persisted rows omit the key and
+  clients tolerate its absence.
+- `backend/app/services/match_queries.py` + `schemas/matches.py`:
+  `GET /api/matches/{id}` adds `last_seq` (highest persisted ball seq for the
+  match across all cycles) so clients can bound their initial sync window
+  instead of loading full history.
+- `backend/app/realtime/websocket.py`: opt-in `ready=1` query flag. After the
+  confirmed subscription and the PostgreSQL replay, the server sends
+  `{"type":"stream_ready","match_id":…,"since":…,"last_seq":…}` before draining
+  buffered live events. Absent/`0` keeps the exact Phase 3 wire format; any
+  other value closes `4400`. The frozen `/ws?matchId=&since=` contract and all
+  ball payload fields are unchanged.
+
+### Frontend live match centre
+
+- Reusable modules: `types/realtime.ts`, `services/liveEvents.ts` (frame
+  parser + URL builder), `services/liveReplay.ts` (`MatchReplayController`),
+  `hooks/useBallReplay.ts`, `hooks/useMatchWebSocket.ts`,
+  `hooks/useLiveMatch.ts`, `utils/liveMatch.ts`, components
+  `LiveConnectionIndicator`, `LiveScoreboard`, `BallByBallFeed`,
+  `RecentDeliveries`, page `MatchCentrePage` and route `/matches/:matchId`
+  (linked from every match card).
+- **Initial sync:** match detail → bounded latest-delivery window
+  (`since = max(0, last_seq - 60)`) → scorecard (404 tolerated before a cycle
+  exists). The WS cursor starts at the window head, lowered to the scorecard's
+  innings `last_seq` when that snapshot is older, so the scoreboard cannot skip
+  persisted deliveries. Full history never enters browser memory; the feed/DOM
+  is capped at 200 deliveries while gap recovery still applies every missed ball.
+- **Scoreboard and feed:** runs/wickets/overs/run rate, current batters, bowler,
+  current over, last delivery and recent sequence are taken from the scorecard
+  or the ball event's authoritative `score`/`innings_state`; no cricket rules
+  run in the browser. Boundaries/wickets are highlighted, extras/wicket/delivery
+  types are labelled, and the score animation is cosmetic only (respects
+  `prefers-reduced-motion` through the existing global rule).
+- **Reconnect algorithm (`MatchReplayController`):** exponential backoff with
+  jitter and a 10 s cap; non-retryable close codes (`4400/4401/4404`) stop
+  retrying; cleanup aborts the socket, timers and replay on unmount. Every valid
+  frame is match-scoped and validated. Duplicates (`seq <= lastApplied`) are
+  ignored; a gap (`seq > lastApplied + 1`) or an advertised `stream_ready` head
+  buffers live frames and starts exactly one REST recovery
+  (`GET /api/matches/:id/balls?since=lastSeq`), applies persisted balls in
+  ascending order, drains the buffer without duplicates and repeats if draining
+  reveals another gap. Failures retry with backoff and surface an error; a
+  disposed controller drops all work.
+- **Connection status:** the indicator only claims `Live` after `stream_ready`;
+  replay frames, reconnects, Redis interruptions and non-retryable closes are
+  shown distinctly (`Syncing replay`, `Reconnecting`, `Feed unavailable`,
+  `Catching up` during gap recovery).
+- **Scorecard refresh:** triggered by lifecycle events, innings/cycle changes,
+  recovery completion and unknown player names; serialized (one in-flight
+  request, queued re-run), bounded retries, and guarded by a monotonic
+  latest-applied sequence so a stale response can never roll live values
+  backwards.
+
+### Verification evidence (all measured 2026-12-21)
+
+- Backend: **153 passed**; Ruff check/format clean; mypy clean in 50 files.
+- Frontend: typecheck/lint clean; **41 passed** in 8 files; production build
+  succeeds (136 modules).
+- 50-client load probe (75 s, 40-ball rewind, single Docker API through Nginx):
+  50/50 connected and `stream_ready`, 70 persisted deliveries in ground truth,
+  3,550 ball frames, **0 missing, 0 duplicates, 0 out-of-order, 0 raw gaps,
+  0 disconnects**; live persistence-to-client latency **p50 0.113 s,
+  p95 0.166 s, max 0.196 s** (all ≤ 1 s).
+- Two API instances (Docker backend + a second local Uvicorn against the same
+  PostgreSQL/Redis), 50 clients split 25/25 for 60 s: **0 missing, 0
+  duplicates, 0 out-of-order**; p50 0.098 s, p95 0.145 s, max 0.158 s.
+- Live Redis interruption: socket closed `1011` (never falsely live), new
+  connections closed `1011`, three deliveries persisted during the outage
+  (seq 3857–3859), and after Redis restarted the client reconnected with
+  `since` and received every persisted delivery in order (0 missing,
+  0 duplicates) before resuming live.
+- Browser check on the real stack: match centre showed `Live` with real
+  scoreboard/feed data and updated on new balls (seq 3874 → 3876); restarting
+  the backend container showed `Reconnecting` (close 1006, seq frozen), then
+  automatic return to `Live` at seq 3886 with the missed range applied and
+  no gap alert.
+
+### Independent review
+
+An independent reviewer audited the uncommitted Phase 3.1 diff and reported
+**no critical or high issues**. Follow-up fixes (all re-tested): per-innings
+monotonic applied-sequence tracking for replayed balls, permanent-error pause
+in gap recovery, REST resync after rejected frames, backoff reset only on real
+deliveries, `Syncing name…` instead of raw UUIDs, and live-region/keyboard
+accessibility of the connection indicator and recent-deliveries list. Remaining
+review notes are documented as limitations (older backend without `last_seq`,
+cursor ahead of persisted data after a database reseed).
+
+### Phase 3.1 known limitations (honest notes)
+
+- Load was generated from one host over loopback: it measures server-side
+  handling and fan-out, not WAN latency or 100k-user scale. Latency assumes
+  client/server clock agreement (same machine here; the probe fails on negative
+  samples).
+- The load probe checks deliveries against ground truth fetched at the end of
+  the measurement window; a ball persisted after that snapshot is not part of
+  the checked set.
+- Lifecycle events remain live-only (no `seq`), so they are not replayed after
+  reconnect; the scorecard refresh after recovery reconciles state instead.
+- Gap recovery retries indefinitely with a 5 s cap while a known persisted head
+  is unreachable (it never silently skips); the UI surfaces the error.
+- `innings_state`/`last_seq` are present only on rows/detail written by the
+  Phase 3.1 backend; older outbox rows and cached clients degrade gracefully.
+  If an older backend omits `MatchDetail.last_seq`, initial sync falls back to
+  `since=0` (full history). A client cursor ahead of persisted data (for
+  example a tab open across a demo database reseed) receives `stream_ready` at
+  its own `since` and will not see lower sequences until it reloads.
+- Phase 3 limitations still stand: at-least-once duplicates possible,
+  no WS rate limiting, single outbox publisher by default, no HTTPS/WSS
+  production deployment.
+
 ## Next move — Phase 4 approval required
 
 Planned Phase 4 scope (not started): over predictions (one lock per fan per
@@ -632,4 +755,4 @@ outbox/WebSocket path. No prediction/leaderboard models, endpoints, or UI exist
 yet.
 
 **Awaiting explicit developer approval before writing any Phase 4 code or
-pushing the Phase 3 commit.**
+pushing the Phase 3.1 commit.**
