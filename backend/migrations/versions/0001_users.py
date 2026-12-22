@@ -25,12 +25,8 @@ def upgrade() -> None:
         sa.Column("email", sa.String(length=320), nullable=False),
         sa.Column("name", sa.String(length=80), nullable=False),
         sa.Column("password_hash", sa.String(length=255), nullable=False),
-        sa.Column(
-            "role", sa.String(length=16), server_default="fan", nullable=False
-        ),
-        sa.Column(
-            "is_active", sa.Boolean(), server_default=sa.true(), nullable=False
-        ),
+        sa.Column("role", sa.String(length=16), server_default="fan", nullable=False),
+        sa.Column("is_active", sa.Boolean(), server_default=sa.true(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -44,9 +40,7 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.PrimaryKeyConstraint("id", name="pk_users"),
-        sa.CheckConstraint(
-            "role IN ('fan', 'admin')", name="ck_users_role_valid"
-        ),
+        sa.CheckConstraint("role IN ('fan', 'admin')", name="ck_users_role_valid"),
     )
     op.create_index("ix_users_email", "users", ["email"], unique=True)
 

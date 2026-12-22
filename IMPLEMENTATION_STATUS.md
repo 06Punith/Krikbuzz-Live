@@ -1,10 +1,13 @@
 # Krikbuzz Live — Implementation Status
 
 Last updated: **2026-12-22**
-Current phase: **Phase 4 complete in the working tree (pending review/commit)**
+Current phase: **Phase 4 complete; final verification documented (verification
+commit awaiting push approval; Phase 5 not started)**
 Repository branch: `main` (Phase 1 pushed at `f883598`; Phase 2 pushed at
 `2f6394e`; Phase 3 pushed at `26e8dc2`; Phase 3.1 pushed at `523afab`; Phase 4
-is uncommitted until its verification report is reviewed; see `git log`).
+implementation pushed at `34f2da2`; Phase 4 final verification report and small
+verification tooling/formatting changes are in a follow-up local commit that
+has not been pushed pending explicit approval; see `git log`).
 
 This file is the honest source of truth for what is implemented, how it was
 verified, and what is still missing. Nothing in later phases is started before
@@ -18,8 +21,8 @@ the developer explicitly approves it.
 | **1** | FastAPI foundation, health, auth (signup/login/me/logout), Argon2id + JWT, PostgreSQL-backed server-side roles, Redis rate limiting, admin bootstrap + overview, React/Vite/Tailwind shell, auth pages, protected admin console, Nginx frontend image, tests and Docker full stack | **Complete** |
 | **2** | Cricket engine and T20 match/innings/ball model, deterministic rule correctness, autonomous `demo` simulator with Redis leader lease/fencing, admin-only `POST /api/matches/:id/simulate`, persisted matches + ball history read endpoint | **Complete** |
 | **3** | Transactional outbox publisher worker, Redis Pub/Sub fan-out, WebSocket hub with subscribe → buffer → replay → drain → live ordering and client de-duplication, outbox/worker idempotency tests | **Complete** |
-| **3.1** | Realtime hardening: React live match centre (`useLiveMatch`, `useMatchWebSocket`, `useBallReplay`, scoreboard/feed components), bounded initial sync, reconnect with exponential backoff + jitter, sequence-gap detection and REST replay recovery, `stream_ready` marker, authoritative `innings_state`, Redis interruption recovery verification, 50-client load/latency probe | **Complete in working tree** |
-| **4** | Over predictions (one lock per fan per over, next-upcoming-over enforcement, shared match row lock), exactly-once over settlement (exact 10 / adjacent 3 / otherwise 0, extras included, terminal partial over), live leaderboard API + UI, realtime leaderboard refresh, persistent moderated fan chat (real Gemini provider, fail-closed), Redis atomic sliding-window chat limiter, realtime chat events through existing outbox | **Complete in working tree** |
+| **3.1** | Realtime hardening: React live match centre (`useLiveMatch`, `useMatchWebSocket`, `useBallReplay`, scoreboard/feed components), bounded initial sync, reconnect with exponential backoff + jitter, sequence-gap detection and REST replay recovery, `stream_ready` marker, authoritative `innings_state`, Redis interruption recovery verification, 50-client load/latency probe | **Complete** |
+| **4** | Over predictions (one lock per fan per over, next-upcoming-over enforcement, shared match row lock), exactly-once over settlement (exact 10 / adjacent 3 / otherwise 0, extras included, terminal partial over), live leaderboard API + UI, realtime leaderboard refresh, persistent moderated fan chat (real Gemini provider, fail-closed), Redis atomic sliding-window chat limiter, realtime chat events through existing outbox | **Complete — implementation at `34f2da2`; final verification in `docs/PHASE4_FINAL_VERIFICATION.md`** |
 | **5** | Grounded AI commentary + Ask the Match + innings summaries with deterministic labelled fallbacks, async AI workers (chat moderation was delivered in Phase 4) | **Not started — needs approval** |
 | **6** | PWA install/service worker, Web Push (VAPID), voice input and remaining competition bonus UX | **Not started — needs approval** |
 | **7** | Verification hardening: replay-race tests, restart recovery tests, `websocket_load_test.py` / scaling checks, accessibility and security review, performance measurements (only real measured results recorded) | **Not started — needs approval** |
@@ -27,7 +30,8 @@ the developer explicitly approves it.
 
 > **Gate:** Phase 4 work began only after the developer explicitly approved it
 > after reviewing the Phase 3.1 report. Phase 5 work does not begin until the
-> developer explicitly approves it after reviewing this Phase 4 report.
+> developer explicitly approves it after reviewing this Phase 4 report and
+> final verification; the verification commit has not been pushed.
 
 ## Phase 0 — verified foundation
 
@@ -745,7 +749,7 @@ cursor ahead of persisted data after a database reseed).
   no WS rate limiting, single outbox publisher by default, no HTTPS/WSS
   production deployment.
 
-## Phase 4 — over predictions, exactly-once scoring, leaderboard and moderated fan chat (working tree)
+## Phase 4 — over predictions, exactly-once scoring, leaderboard and moderated fan chat (committed at `34f2da2`)
 
 Approved explicitly by the developer after Phase 3.1. Phase 4 was scoped to
 include moderated fan chat plus the prediction/leaderboard engine.
@@ -1011,6 +1015,73 @@ All tests ran against real isolated PostgreSQL 16 (`krikbuzz_test` on port
   `scripts/moderation_smoke.py` was verified. No AI output or real moderation
   verdict is claimed.
 
+### Phase 4 final verification (measured 2026-12-22, on top of `34f2da2`)
+
+Full report: [`docs/PHASE4_FINAL_VERIFICATION.md`](docs/PHASE4_FINAL_VERIFICATION.md).
+Every result below was measured in this final pass; no real-key Gemini result
+is claimed.
+
+- **Gemini key availability:** host `GEMINI_API_KEY`/`GOOGLE_API_KEY` absent,
+  root `.env` has neither key (key names checked only, values never printed),
+  `backend/.env` absent, running backend container key empty with
+  `AI_PROVIDER=gemini`. `scripts/moderation_smoke.py` (expanded in this pass to
+  six samples: normal cricket discussion, cricket criticism, harassment, hate,
+  threat, targeted degradation) exited `2` with the missing-key message and
+  made no network request. Safe `.env`/shell configuration steps for a later
+  real-key run are documented in the report.
+- **Live backend through Nginx (`http://127.0.0.1:5173`):** all six containers
+  healthy; `/api/health` `200 {"status":"ok"}`; readiness `200` database+Redis
+  ok. Disposable fan prediction submission for open over 10 (`0-5`) → `200`
+  pending, duplicate → `409`, state showed submitted; a second fan's over-13
+  `6-10` call settled against persisted 20 runs (`11+`) for **+3** points.
+  Leaderboard `200` with 2 tied rank-1 entries (3 pts, 1/1, 100%) and signed-in
+  `current_user`; DB held 2 predictions, 2 prediction_scores, 2 leaderboard
+  outbox rows. Chat history `200` empty. Missing-key chat bursts: fresh fan got
+  five `503`s, 6th attempt **`429` with numeric `Retry-After: 10`**, independent
+  fan got `503` (per-user independence). PostgreSQL stayed at **0 chat_messages
+  and 0 chat outbox rows**; logs carried only `ModerationProviderError` class,
+  no message/key. Auth/validation boundaries live: unauth/invalid token `401`,
+  empty or 281-char text `422`, unknown match `404`.
+- **Live Redis interruption:** stopping `redis` made readiness `503` with Redis
+  `unavailable`; public chat history remained `200`; authenticated chat POST
+  returned fail-closed `503` via JWT revocation dependency
+  (`Authentication service is temporarily unavailable.`) before the limiter,
+  with no chat/outbox writes. Restarted Redis → readiness `200` and all healthy.
+  Limiter-specific failure (`enforce_rate_limit` error, moderation not called,
+  `503`) is covered by `test_chat_redis_unavailable_fails_closed_without_moderation`.
+- **Live browser (`/matches/demo`, no redesign):** logged in as disposable fan;
+  connection `LIVE` with advancing seq; prediction panel showed open over and
+  buckets, accepted/locked `6-10` call for over 13, calculating state, then
+  revealed **`+3 pts`** with actual 20 runs (`11+`), total points 3 and scored
+  history; leaderboard refreshed live with two tied rank-1 rows and `YOU` /
+  `YOUR POSITION` summary. Empty chat history rendered; normal send with missing
+  key showed `Chat moderation is temporarily unavailable...` and preserved
+  input with 0 messages; next send after slots consumed showed
+  `Rate limit reached. Try again in 4 seconds.` During Redis stop the UI showed
+  `SYNCING`/`RECONNECTING`, then recovered to `LIVE`, advanced seq 7372 → 7377
+  and refetched `/api/matches/demo/chat?limit=200`; console had only expected
+  503/429 failed-resource entries and no JS exceptions.
+- **Not live-verified in browser:** accepted `200` chat, realtime `chat` WS
+  delivery/dedupe, moderation-rejection `422` UI and catch-up of actual accepted
+  messages (no key). These remain covered only by the 58 Vitest tests and
+  deterministic-provider backend tests.
+- **Final automated quality gate:** backend **203 passed** in 155.93s; `ruff
+  check .` clean; `ruff format --check .` → **82 files already formatted**
+  (after whitespace-only formatting of `backend/migrations/versions/0001_users.py`);
+  `mypy app` clean in 58 files; smoke script Ruff lint/format clean; frontend
+  typecheck/lint clean, **58 passed** in 9 files, build succeeds (142 modules,
+  JS 442.39 kB / 131.16 kB gzip). Phase 3.1 WS tests remain in the passing
+  suite.
+- **Final 50-client WS probe rerun:** 50/50 clients ready, 24 persisted
+  deliveries (`seq 7390..7413`), 1,250 ball frames, 0 missing/duplicate/
+  out-of-order/raw-gap/disconnect; latency p50 **0.109 s**, p95 **0.157 s**,
+  max **0.174 s** → **PASS**.
+- **Small verification-pass changes:** six-sample moderation smoke matrix in
+  `scripts/moderation_smoke.py` (and removal of an unused `noqa`), whitespace-only
+  Ruff formatting of migration `0001_users.py`, new final verification report and
+  this status update. No application logic or frontend behaviour changed; the
+  migration edit is whitespace-only formatting.
+
 ### Phase 4 known limitations (honest notes)
 
 - **Real Gemini moderation smoke unrun:** the Gemini provider is covered by
@@ -1040,9 +1111,12 @@ All tests ran against real isolated PostgreSQL 16 (`krikbuzz_test` on port
 - **Prediction open-over model:** the open over is derived from persisted
   innings projection/over presence; a match with no live innings returns
   `unavailable` (`open_over: null`). There is no editing/deleting predictions.
-- **No real-key browser chat session was exercised**; frontend behavior was
-  verified by 58 Vitest/Testing Library tests and the live-stack REST checks
-  above, plus the rebuilt production bundle served by Nginx.
+- **No real-key browser chat session was exercised** (no accepted chat message
+  or realtime `chat` frame could be produced); live browser verification in the
+  final pass covered the match centre, predictions/settlement/leaderboard,
+  chat history/empty state, missing-key 503 feedback, 429 rate-limit feedback
+  and reconnect resync, while accepted/rejected chat flows are covered by the
+  58 Vitest/Testing Library tests and deterministic-provider backend tests.
 - Phase 1–3.1 limitations remain as listed in their sections (simplified
   cricket rules, at-least-once realtime, localStorage token, local HTTP-only
   stack, no CI/E2E, etc.).
@@ -1054,4 +1128,4 @@ summaries with deterministic labelled fallbacks and async AI workers (chat
 moderation was delivered in Phase 4). No Phase 5 code or models exist yet.
 
 **Awaiting explicit developer approval before writing any Phase 5 code or
-pushing the Phase 4 commit.**
+pushing the Phase 4 final verification commit.**

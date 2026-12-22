@@ -10,7 +10,9 @@
 > later phases and are not claimed as built.
 > See `IMPLEMENTATION_STATUS.md` for evidence and phase gates,
 > [`docs/PHASE31_TEST_REPORT.md`](docs/PHASE31_TEST_REPORT.md) for measured
-> load/latency results, and
+> load/latency results,
+> [`docs/PHASE4_FINAL_VERIFICATION.md`](docs/PHASE4_FINAL_VERIFICATION.md) for
+> live Phase 4 verification and the missing-key limitation, and
 > [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md) for the implemented
 > schema.
 
@@ -400,9 +402,11 @@ docs/                 DATABASE_SCHEMA.md and later protocol/report notes
     output/errors). Disallowed returns `422`; rejected messages are never
     persisted or broadcast. Deterministic provider exists only as a test
     dependency override. Logs omit message content and API key.
-  - `scripts/moderation_smoke.py` performs a real-key smoke call when
-    `GEMINI_API_KEY` is supplied (its missing-key path was verified locally; no
-    real key was available here, so the live smoke run is honestly unrun).
+  - `scripts/moderation_smoke.py` covers a six-category real-key matrix
+    (normal cricket discussion, cricket criticism, harassment, hate, threat,
+    targeted degradation) when `GEMINI_API_KEY` is supplied. Only its
+    missing-key path (exit `2`, no network call) was verified locally; no real
+    key was available here, so the live smoke run is honestly unrun.
 - **Realtime extension:** accepted chat writes `chat_messages` + `chat`
   outbox event `{"type":"chat","message":{id,match_id,user:{name},text,
   created_at}}` atomically; settlement writes `{"type":"leaderboard",

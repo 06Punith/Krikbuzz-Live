@@ -98,6 +98,7 @@ scripts/
 docs/
   DATABASE_SCHEMA.md  implemented Phase 2/4 tables, constraints, event types, replay
   PHASE31_TEST_REPORT.md  measured Phase 3.1 test and load results
+  PHASE4_FINAL_VERIFICATION.md  measured Phase 4 final verification and missing-key limitation
 docker-compose.yml  isolated local stack (db, redis, backend, frontend, simulator, outbox)
 Dockerfile.backend  backend/simulator/outbox image (Alembic upgrade on API entrypoint)
 .env.example        environment template (copy to .env, never commit .env)
@@ -371,7 +372,7 @@ database 15 (it never reads or modifies the development `krikbuzz` data).
 cd backend
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m ruff check .
-.\.venv\Scripts\python.exe -m ruff format --check app tests migrations\versions\0002_cricket_scoring.py
+.\.venv\Scripts\python.exe -m ruff format --check .
 .\.venv\Scripts\python.exe -m mypy app
 
 # Frontend
@@ -438,16 +439,27 @@ prints p50/p95/max persistence-to-client latency.
 - **Real AI moderation smoke test:** **not executed** on this machine because
   no real `GEMINI_API_KEY`/`GOOGLE_API_KEY` was available; only the script's
   missing-key path was verified (it prints a no-key message and makes no
-  network request). Gemini provider behavior is covered by mocked-transport unit
-  tests and fail-closed API tests; no live AI verdict is claimed.
+  network request). The smoke script covers normal discussion, cricket
+  criticism, harassment, hate, threats and targeted degradation. Gemini provider
+  behavior is covered by mocked-transport unit tests and fail-closed API tests;
+  no live AI verdict is claimed.
+- **Final verification pass (2026-12-22):** live backend and browser checks were
+  rerun against the Docker stack through Nginx: predictions submit/lock/settle
+  and live leaderboard refresh, missing-key chat `503` with no DB/outbox writes,
+  6th-attempt `429` with numeric `Retry-After`, Redis interruption fail-closed
+  recovery and reconnect history resync, plus a fresh 50-client WS probe
+  (**PASS**, p50 0.109 s / p95 0.157 s / max 0.174 s). Full details and the
+  unverified real-key items are in
+  [`docs/PHASE4_FINAL_VERIFICATION.md`](docs/PHASE4_FINAL_VERIFICATION.md).
 - **Full-cycle verification:** tests complete a seeded full T20 cycle (~two
   innings, realistic runs/boundaries/extras/wickets), roll over into cycle 2
   while preserving older history, and verify the global `seq` continues and both
   completed scorecards agree with independent replay.
 
 Detailed evidence, limitations and the phase roadmap are in
-[`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) and
-[`docs/PHASE31_TEST_REPORT.md`](docs/PHASE31_TEST_REPORT.md).
+[`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md),
+[`docs/PHASE31_TEST_REPORT.md`](docs/PHASE31_TEST_REPORT.md) and
+[`docs/PHASE4_FINAL_VERIFICATION.md`](docs/PHASE4_FINAL_VERIFICATION.md).
 
 ## Known limitations (through Phase 4)
 

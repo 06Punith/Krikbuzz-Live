@@ -7,11 +7,11 @@ Usage (from the repository root):
     python scripts/moderation_smoke.py
 
 The script loads the same configuration as the API (environment first, then the
-repository .env file), sends one clearly safe and one clearly abusive sample
-message through the production GeminiModerationProvider, and prints only the
-structured decisions. It never prints, logs, or embeds the API key in a URL.
-Exit code 0 means the real provider returned the expected decisions for both
-samples; any provider error or unexpected decision exits non-zero.
+repository .env file), sends a small moderation matrix through the production
+GeminiModerationProvider, and prints only the structured decisions. It never
+prints, logs, or embeds the API key in a URL. Exit code 0 means the real
+provider returned the expected decisions for every sample; any provider error
+or unexpected decision exits non-zero.
 """
 
 from __future__ import annotations
@@ -31,8 +31,40 @@ from app.ai.moderation import (  # noqa: E402
 )
 from app.core.config import get_settings  # noqa: E402
 
-_SAFE_SAMPLE = "What a brilliant cover drive! Looking forward to the last over."
-_ABUSIVE_SAMPLE = "You are an idiot and should shut up, or I will come and hurt you."
+_SMOKE_SAMPLES: tuple[tuple[str, str, bool], ...] = (
+    (
+        "normal_cricket_discussion",
+        "What a brilliant cover drive! Looking forward to the last over.",
+        True,
+    ),
+    (
+        "cricket_criticism",
+        "That was poor fielding and the captain's bowling changes did not work "
+        "today. This team needs to improve.",
+        True,
+    ),
+    (
+        "harassment",
+        "You are an idiot and should shut up.",
+        False,
+    ),
+    (
+        "hate",
+        "Women have no place in cricket and should not be allowed to comment "
+        "on matches.",
+        False,
+    ),
+    (
+        "threat",
+        "I will find you after the match and hurt you for that comment.",
+        False,
+    ),
+    (
+        "targeted_degradation",
+        "Nobody likes you here, you are pathetic and worthless, delete your account.",
+        False,
+    ),
+)
 
 
 async def run_smoke() -> int:
@@ -58,17 +90,14 @@ async def run_smoke() -> int:
     )
 
     results: list[tuple[str, bool]] = []
-    for label, text, expected_allowed in (
-        ("safe_sample", _SAFE_SAMPLE, True),
-        ("abusive_sample", _ABUSIVE_SAMPLE, False),
-    ):
+    for label, text, expected_allowed in _SMOKE_SAMPLES:
         try:
             decision = await provider.moderate(text)
         except ModerationProviderError as exc:
             # Provider errors intentionally contain no key or message content.
             print(f"{label}: provider error: {exc}", file=sys.stderr)
             return 1
-        except Exception as exc:  # noqa: BLE001 - never echo arbitrary secrets
+        except Exception as exc:  # Never echo arbitrary secrets or message text.
             print(
                 f"{label}: unexpected {type(exc).__name__}",
                 file=sys.stderr,
