@@ -1,8 +1,12 @@
+import { useEffect } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { BallByBallFeed } from "../components/matches/BallByBallFeed";
+import { ChatPanel } from "../components/matches/ChatPanel";
+import { LeaderboardPanel } from "../components/matches/LeaderboardPanel";
 import { LiveConnectionIndicator } from "../components/matches/LiveConnectionIndicator";
 import { LiveScoreboard } from "../components/matches/LiveScoreboard";
+import { PredictionPanel } from "../components/matches/PredictionPanel";
 import { RecentDeliveries } from "../components/matches/RecentDeliveries";
 import { buttonClasses } from "../components/ui/buttonStyles";
 import { Card } from "../components/ui/Card";
@@ -14,7 +18,9 @@ import {
   ShieldIcon,
 } from "../components/ui/icons";
 import { useLiveMatch } from "../hooks/useLiveMatch";
+import { useMatchEngagement } from "../hooks/useMatchEngagement";
 import { usePageTitle } from "../hooks/usePageTitle";
+import { useAuthStore } from "../store/authStore";
 
 function MatchCentreSkeleton() {
   return (
@@ -48,7 +54,29 @@ function MatchCentreSkeleton() {
 export function MatchCentrePage() {
   const params = useParams<{ matchId: string }>();
   const matchId = params.matchId ?? "";
-  const live = useLiveMatch(matchId);
+  const token = useAuthStore((state) => state.token);
+  const engagement = useMatchEngagement(matchId, token);
+  const {
+    predictionsQuery,
+    submitPrediction,
+    refreshPredictions,
+    leaderboardQuery,
+    refreshLeaderboard,
+    chat,
+    liveHandlers,
+  } = engagement;
+  const live = useLiveMatch(matchId, {
+    onChatMessage: liveHandlers.onChatMessage,
+    onLeaderboardEvent: liveHandlers.onLeaderboardEvent,
+    onLiveBall: liveHandlers.onLiveBall,
+    onLifecycleEvent: liveHandlers.onLifecycleEvent,
+  });
+  const { onRealtimeLive } = liveHandlers;
+  useEffect(() => {
+    // Every transition to live (including reconnects) catches up on chat
+    // history, leaderboard scores and the open prediction over from REST.
+    if (live.connectionStatus === "live") onRealtimeLive();
+  }, [live.connectionStatus, onRealtimeLive]);
   usePageTitle(
     live.detail ? `${live.detail.name} · Match centre` : "Match centre",
   );
@@ -128,12 +156,48 @@ export function MatchCentrePage() {
               deliveries={live.deliveries}
             />
 
-            <div className="grid gap-5 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,0.7fr)] lg:items-start">
-              <BallByBallFeed
-                deliveries={live.deliveries}
-                innings={live.innings}
-                scorecardSyncing={live.scorecardSyncing}
+            <div className="grid gap-5 xl:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] xl:items-start">
+              <PredictionPanel
+                state={predictionsQuery.data}
+                isLoading={predictionsQuery.isLoading}
+                isFetching={predictionsQuery.isFetching}
+                error={predictionsQuery.isError ? predictionsQuery.error : null}
+                isAuthenticated={Boolean(token)}
+                onSubmit={submitPrediction}
+                onRefresh={refreshPredictions}
               />
+              <LeaderboardPanel
+                data={leaderboardQuery.data}
+                isLoading={leaderboardQuery.isLoading}
+                isFetching={leaderboardQuery.isFetching}
+                error={
+                  leaderboardQuery.isError ? leaderboardQuery.error : null
+                }
+                isAuthenticated={Boolean(token)}
+                onRefresh={refreshLeaderboard}
+              />
+            </div>
+
+            <div className="grid gap-5 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,0.7fr)] lg:items-start">
+              <div className="space-y-5">
+                <BallByBallFeed
+                  deliveries={live.deliveries}
+                  innings={live.innings}
+                  scorecardSyncing={live.scorecardSyncing}
+                />
+                <ChatPanel
+                  messages={chat.messages}
+                  hasMore={chat.hasMore}
+                  initialLoading={chat.initialLoading}
+                  olderLoading={chat.olderLoading}
+                  error={chat.error}
+                  onRetry={chat.retry}
+                  onLoadOlder={chat.loadOlder}
+                  onSend={chat.sendMessage}
+                  connectionStatus={live.connectionStatus}
+                  isAuthenticated={Boolean(token)}
+                />
+              </div>
 
               <aside className="space-y-5">
                 <RecentDeliveries

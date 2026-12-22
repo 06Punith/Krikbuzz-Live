@@ -1,10 +1,10 @@
 # Krikbuzz Live — Implementation Status
 
-Last updated: **2026-12-21**
-Current phase: **Phase 3.1 complete in the working tree (pending commit/review)**
+Last updated: **2026-12-22**
+Current phase: **Phase 4 complete in the working tree (pending review/commit)**
 Repository branch: `main` (Phase 1 pushed at `f883598`; Phase 2 pushed at
-`2f6394e`; Phase 3 pushed at `26e8dc2`; Phase 3.1 is uncommitted until its
-verification report is reviewed; see `git log`).
+`2f6394e`; Phase 3 pushed at `26e8dc2`; Phase 3.1 pushed at `523afab`; Phase 4
+is uncommitted until its verification report is reviewed; see `git log`).
 
 This file is the honest source of truth for what is implemented, how it was
 verified, and what is still missing. Nothing in later phases is started before
@@ -19,15 +19,15 @@ the developer explicitly approves it.
 | **2** | Cricket engine and T20 match/innings/ball model, deterministic rule correctness, autonomous `demo` simulator with Redis leader lease/fencing, admin-only `POST /api/matches/:id/simulate`, persisted matches + ball history read endpoint | **Complete** |
 | **3** | Transactional outbox publisher worker, Redis Pub/Sub fan-out, WebSocket hub with subscribe → buffer → replay → drain → live ordering and client de-duplication, outbox/worker idempotency tests | **Complete** |
 | **3.1** | Realtime hardening: React live match centre (`useLiveMatch`, `useMatchWebSocket`, `useBallReplay`, scoreboard/feed components), bounded initial sync, reconnect with exponential backoff + jitter, sequence-gap detection and REST replay recovery, `stream_ready` marker, authoritative `innings_state`, Redis interruption recovery verification, 50-client load/latency probe | **Complete in working tree** |
-| **4** | Over predictions (one lock per fan per over), exactly-once over settlement, live leaderboard API + UI, realtime leaderboard refresh | **Not started — needs approval** |
-| **5** | Moderated fan chat (fail-closed moderation), Redis sliding-window chat limiter, grounded AI commentary + Ask the Match + innings summaries with deterministic labelled fallbacks, async AI workers | **Not started — needs approval** |
+| **4** | Over predictions (one lock per fan per over, next-upcoming-over enforcement, shared match row lock), exactly-once over settlement (exact 10 / adjacent 3 / otherwise 0, extras included, terminal partial over), live leaderboard API + UI, realtime leaderboard refresh, persistent moderated fan chat (real Gemini provider, fail-closed), Redis atomic sliding-window chat limiter, realtime chat events through existing outbox | **Complete in working tree** |
+| **5** | Grounded AI commentary + Ask the Match + innings summaries with deterministic labelled fallbacks, async AI workers (chat moderation was delivered in Phase 4) | **Not started — needs approval** |
 | **6** | PWA install/service worker, Web Push (VAPID), voice input and remaining competition bonus UX | **Not started — needs approval** |
 | **7** | Verification hardening: replay-race tests, restart recovery tests, `websocket_load_test.py` / scaling checks, accessibility and security review, performance measurements (only real measured results recorded) | **Not started — needs approval** |
 | **8** | Production deployment independent of the developer's machine, HTTPS/WSS, managed/persistent PostgreSQL + Redis, external AI secret management, final submission docs | **Not started — needs approval** |
 
-> **Gate:** Phase 4 work does not begin until the developer explicitly approves
-> it after reviewing this Phase 3 report. Phase 3 gating was approved explicitly
-> by the developer on 2026-12-21.
+> **Gate:** Phase 4 work began only after the developer explicitly approved it
+> after reviewing the Phase 3.1 report. Phase 5 work does not begin until the
+> developer explicitly approves it after reviewing this Phase 4 report.
 
 ## Phase 0 — verified foundation
 
@@ -745,14 +745,313 @@ cursor ahead of persisted data after a database reseed).
   no WS rate limiting, single outbox publisher by default, no HTTPS/WSS
   production deployment.
 
-## Next move — Phase 4 approval required
+## Phase 4 — over predictions, exactly-once scoring, leaderboard and moderated fan chat (working tree)
 
-Planned Phase 4 scope (not started): over predictions (one lock per fan per
-match/cycle/innings/over validated from persisted state), exactly-once over
-settlement using unique scoring operations when an over completes, live
-leaderboard API + UI, and realtime leaderboard refresh over the Phase 3
-outbox/WebSocket path. No prediction/leaderboard models, endpoints, or UI exist
-yet.
+Approved explicitly by the developer after Phase 3.1. Phase 4 was scoped to
+include moderated fan chat plus the prediction/leaderboard engine.
 
-**Awaiting explicit developer approval before writing any Phase 4 code or
-pushing the Phase 3.1 commit.**
+### Schema (`0003_predictions_chat`)
+
+- Migration `backend/migrations/versions/0003_predictions_chat.py` (revision
+  `0003_predictions_chat`, down `0002_cricket`) creates:
+  - `predictions` — `id`, `user_id` FK, `match_id` FK, `cycle_id` FK,
+    `innings_id` FK, `innings_number`, `over_number`, `bucket` CHECK
+    `0-5`/`6-10`/`11+`, `created_at`, `settled_at`; unique
+    `(user_id, match_id, cycle_id, innings_number, over_number)`; CHECK innings
+    `1..2`, over `1..20`; indexes on `(match_id, innings_id, over_number)` and
+    `(user_id, match_id, created_at)`.
+  - `prediction_scores` — immutable settlement rows with unique
+    `prediction_id` (exactly-once backstop) and unique
+    `(match_id, cycle_id, innings_number, over_number, user_id)`; CHECK
+    `actual_runs >= 0`, bucket values, `points IN (0, 3, 10)`,
+    exact/points consistency (exact => 10; non-exact => 0 or 3) and
+    `is_correct = (points > 0)`; indexes on `(match_id, user_id)` and
+    `(match_id, points)`.
+  - `chat_messages` — `id`, `match_id` FK, `user_id` FK, `display_name`
+    snapshot (80), `text` (CHECK length 1..280), `moderation_status` CHECK must
+    be `accepted`, `moderation_category`, `moderation_reason`, `created_at`;
+    indexes on `(match_id, created_at, id)` and `(user_id, created_at)`.
+- `outbox_events.event_type` CHECK extended with `chat` and `leaderboard`;
+  `outbox_events.cycle_id` made nullable (chat can exist for a match with no
+  live cycle). Downgrade deletes `chat`/`leaderboard`/cycle-less outbox rows
+  before restoring the old NOT NULL/check contract.
+- All Phase 4 Pydantic contracts live in `app/schemas/engagement.py`; models in
+  `app/models/engagement.py`; routes in `app/api/routes/engagement.py`.
+
+### Predictions and open-over authority
+
+- `GET /api/matches/{id}/predictions` (auth required, JWT + PostgreSQL user)
+  returns `PredictionStateResponse`: match/cycle/innings ids and numbers,
+  `open_over`, `open_over_state` (`open`/`submitted`/`unavailable`),
+  `my_prediction`, `last_settled`, current-cycle `history` (newest first,
+  limit 50) and cumulative `total_points` across all cycles of the match.
+- `POST /api/matches/{id}/predictions` (auth required) accepts the frozen body
+  `{innings, over, bucket}` (`bucket` one of `0-5`, `6-10`, `11+`; extra fields
+  ignored) and returns the created `PredictionItem`. Missing/invalid token is
+  `401`, malformed body/values `422`, unknown match `404`, and locked/past/
+  future/ended/not-started/duplicate submissions `409` with explanatory detail.
+- Open-over rule (`prediction_service.compute_open_over`): derived only from
+  persisted live-cycle/in-progress-innings state. `current_over = legal_balls //
+  6 + 1`; if the current over has no persisted delivery yet it is the open over,
+  otherwise the following over is open. Innings completion or out-of-range
+  values yield no open over. The frontend never decides or unlocks an over.
+- Submission locks the `Match` row `FOR UPDATE` — the exact same lock every
+  delivery writer takes — then locks the live cycle/innings and re-validates
+  innings/over state. A request racing the first delivery of an over is
+  therefore serialized: either the prediction commits before the over starts or
+  it sees the started over and receives `409`. Duplicate protection is both an
+  explicit check and the unique DB constraint via a nested savepoint that maps
+  `IntegrityError` to `409`.
+
+### Exactly-once settlement and leaderboard
+
+- Scoring (`prediction_service.score_for_bucket`): exact bucket = **10**,
+  adjacent bucket = **3**, otherwise **0**; `is_correct = points > 0`.
+  Actual over runs sum `Ball.total_runs` for every delivery in that over,
+  including all extras (wides/no-balls/byes/leg-byes). Buckets: `0-5`, `6-10`,
+  `11+`.
+- Settlement is wired into `_record_delivery` in the same transaction as the
+  delivering ball and its outbox rows: on the 6th legal ball (`over_completed`)
+  or when the innings completes (terminal partial over), all unscored
+  predictions for that match/cycle/innings/over are scored and their
+  `prediction_scores` rows plus `predictions.settled_at` are written. Unique
+  `prediction_id` and fan/over constraints make re-scoring impossible. When at
+  least one prediction was settled, a `leaderboard` outbox event
+  `{"type":"leaderboard","match_id":"demo"}` is inserted in the same
+  transaction; if nobody predicted that over, no extra event is emitted.
+- Crash-safety net `reconcile_unsettled_predictions` runs inside
+  `_record_delivery` and on the GET predictions/leaderboard routes. It finds
+  pending prediction groups whose over is complete (6 legal balls, or an innings
+  `completed` with at least one delivery in the over — a never-bowled over is
+  not settled), takes the match lock only when actual work exists, re-checks,
+  settles idempotently and emits a leaderboard event per settled group. Read
+  routes commit only when they settled missed work.
+- `GET /api/matches/{id}/leaderboard` (public; optional bearer token, invalid
+  token still `401`; unknown match `404`) aggregates **persisted scored rows
+  only** over the match's cycles: `rank`, `user_id`, `name`, `total_points`,
+  `predictions_made`, `exact_predictions`, `correct_predictions`, `accuracy`
+  (`round(correct * 100 / made, 2)`, `0` when none). Equal points share a
+  competition rank (`RANK() OVER (ORDER BY total_points DESC)`); display order
+  inside ties is deterministic (`total_points DESC, exact DESC, correct DESC,
+  name ASC, user_id ASC`). Response includes `match_id`, `entries`, `total`,
+  `limit`, `offset`, and `current_user` (the signed-in fan's entry even when
+  outside the requested page). `limit` (1..200) and `offset` (>= 0) are optional;
+  omitting `limit` returns all entries.
+
+### Moderated fan chat
+
+- `GET /api/matches/{id}/chat` (public) returns accepted messages only in
+  chronological order `{messages, limit, has_more}`; `limit` 1..200 (default
+  50), `before` (older page: latest `limit` before the timestamp, returned
+  ascending) and `after` (forward scan ascending) cursor filters; unknown match
+  `404`.
+- `POST /api/matches/{id}/chat` (auth required) accepts only `{text}`; extra
+  fields are ignored and identity comes strictly from the JWT/DB user. Text is
+  sanitized (`\r\n`/`\r`/`\n`/`\t` become spaces, control characters removed,
+  whitespace collapsed) and must remain 1..280 characters (`422` otherwise,
+  including empty). Response shape is `{id, match_id, user:{name}, text,
+  created_at}` — the same object embedded in the WebSocket `chat` event.
+- The handler order is: match existence check (`404`) → capture `user_id` and
+  `display_name` snapshot, release the read transaction → **Redis rate limiter**
+  (`rl:chat:<user_id>`, default limit 5 per rolling 10 s from
+  `CHAT_RATE_LIMIT_*`, existing atomic Lua sliding window with
+  `fail_open=False`) → **moderation** → persist accepted message + outbox row
+  in one transaction.
+- Rate limiting uses Redis only (no process-local state): 6th attempt within
+  the rolling window returns `429` with numeric `Retry-After` and
+  `X-RateLimit-Limit`/`X-RateLimit-Remaining` headers; concurrent requests are
+  atomic across processes and independent per user. Redis unavailability
+  returns `503` before moderation is called. The limiter deliberately runs
+  **before** moderation, so moderation-rejected attempts (and provider-failed
+  attempts that pass rate limiting) consume slots; this is documented in
+  `.env.example` and covered by tests.
+- Moderation is mandatory real AI through the replaceable
+  `ModerationProvider` interface (`app/ai/moderation.py`):
+  - Production dependency `get_moderation_provider()` always constructs
+    `GeminiModerationProvider`; a deterministic `ScriptedModerationProvider` is
+    injected only in tests via FastAPI dependency override.
+  - `GeminiModerationProvider` calls `models/{model}:generateContent` with
+    `x-goog-api-key` header (never key in URL/logs), timeout, model, base URL
+    and retry count from `GEMINI_*` settings. Prompt/system instruction treats
+    the message as JSON-encoded untrusted data and forbids following embedded
+    instructions; response uses JSON MIME + strict schema
+    `{allowed: boolean, category: string, reason: string}` validated with
+    Pydantic strict mode (`extra="forbid"`), tolerating markdown code fences.
+  - Abusive/disallowed decisions return `422` and the message is never
+    persisted or broadcast. Provider `promptFeedback.blockReason` or
+    safety/prohibited finish reasons map to a disallowed `provider_blocked`
+    decision. Missing API key, transport error, exhausted retries (429/5xx),
+    non-retryable HTTP error, malformed envelope/JSON/schema, or any unexpected
+    provider bug all fail closed with `503` (generic detail), never silent
+    acceptance. Logs contain match/user/category/status/error class only — no
+    message text or API key.
+  - Real-key smoke script `scripts/moderation_smoke.py` reads `GEMINI_API_KEY`
+    from the environment, makes a real moderation call and prints decisions
+    without the key or message text. The missing-key path was verified locally
+    (prints `GEMINI_API_KEY is not set...; no network request was made.` and
+    exits 2). **The real-key smoke run has NOT been executed on this machine**
+    because no `GEMINI_API_KEY`/`GOOGLE_API_KEY` is present in the environment
+    or `.env`; see limitations below.
+
+### Realtime extension through the existing outbox
+
+- No second Pub/Sub mechanism and no process-local bypass: accepted chat writes
+  `ChatMessage` + `OutboxEvent(event_type="chat", payload={"type":"chat",
+  "message":{id, match_id, user:{name}, text, created_at}})` in the same
+  transaction. Settlement writes `OutboxEvent(event_type="leaderboard",
+  payload={"type":"leaderboard","match_id":...})` in the delivery/settlement
+  transaction. Both are drained by the existing ordered `OutboxPublisher`
+  worker and fanned out by the existing Redis hub/`/ws` endpoint.
+- `/ws` replays only persisted `ball` events with `seq > since`; live `chat`
+  and `leaderboard` frames are delivered live to connected sockets (and are not
+  part of `seq` replay). Reconnecting clients recover chat via REST history and
+  leaderboard/prediction state via REST, then resume live.
+- Verified in real Uvicorn WebSocket integration test: outbox publisher ->
+  WS delivers `chat` and `leaderboard` frames live while persisting ball replay
+  remains balls-only.
+
+### Frontend integration
+
+- New/changed modules: `types/api.ts` + `types/realtime.ts` (prediction,
+  leaderboard, chat and live event types), `services/engagement.ts`,
+  `services/liveEvents.ts` parser validation for `chat`/`leaderboard`,
+  `services/liveReplay.ts` dispatch of engagement events without touching ball
+  `seq` tracking, `hooks/useBallReplay.ts`, `hooks/useLiveMatch.ts`,
+  `hooks/useMatchEngagement.ts`, `utils/engagement.ts`, and panels
+  `PredictionPanel`, `LeaderboardPanel`, `ChatPanel` integrated into
+  `MatchCentrePage`.
+- **Prediction panel** renders backend-driven states: loading, unauthenticated
+  prompt, API error + retry, open (upcoming over, 3 bucket radios, countdown/
+  open indicator, backend state line, points/history), submitting, accepted,
+  already-submitted (inputs locked), locked, calculating (pending earlier over),
+  over-completed/revealed (actual runs, bucket, points, explanation, history).
+  Late `409` rejections keep a persistent alert while immediately refreshing
+  backend state. Prediction state refreshes on live ball/lifecycle transitions
+  and leaderboard events.
+- **Leaderboard panel** shows rank, fan, points, predictions made, correct,
+  exact and accuracy with the current fan's row highlighted and a separate
+  current-position summary; handles loading, empty, error + retry; refreshes on
+  WebSocket `leaderboard` events by re-querying persisted data (no duplicate
+  row merging).
+- **Chat panel** shows public history with loading/empty/error states, loads
+  older pages via `before`, renders names/text/timestamps with React escaping
+  (no raw HTML), accepts 1..280 chars with counter, sends authenticated POST,
+  shows 422 moderation rejection, 503 moderation unavailable, 429 `Retry-After`
+  countdown with send disabled until expiry, and connection state
+  (`connecting`/`syncing`/`live`/`reconnecting`/`unavailable`). Messages from
+  history, live WebSocket `chat` events and POST responses are merged and
+  de-duplicated by message id; on initial live/reconnect it resyncs recent
+  history (limit 200) to fetch missed messages. Unauthenticated visitors can
+  read history but see a login prompt instead of the composer.
+
+### Phase 4 test and verification evidence (measured 2026-12-22)
+
+All tests ran against real isolated PostgreSQL 16 (`krikbuzz_test` on port
+55432) and Redis 7 DB 15 (port 56379); no mocked database.
+
+- **Backend suite:** `backend/.venv/Scripts/python.exe -m pytest -q` →
+  **203 passed** (153 existing Phase 1–3.1 tests + **50 new Phase 4 tests**).
+  - `tests/test_predictions.py` (8): bucket boundaries and scoring matrix
+    (exact 10 / adjacent 3 / otherwise 0), auth/validation/initial state,
+    full flow (submit -> duplicate 409 -> started-over lock 409 -> revealed
+    status), three-bucket scoring with extras and leaderboard ranking
+    (tie deterministic order/rank + accuracy), idempotent settlement and
+    reconcile recovery of missed scores, partial final over settlement on
+    innings completion + reconcile, concurrent duplicate and multi-user
+    submissions, and submission racing first delivery serialized on the shared
+    match row lock.
+  - `tests/test_chat.py` (9): auth/validation/sanitization/display-name
+    snapshot/outbox, exact 280 vs 281 chars, moderation rejection 422 consumes
+    rate-limit slots, moderation failures and missing key 503 (not persisted/
+    broadcast), 6th message 429 per user independently (5 allowed, 6th denied,
+    other user unaffected, numeric Retry-After), atomic concurrency (e.g.
+    concurrent attempts never exceed limit 5), Redis unavailable fail-closed
+    503 without calling moderation, history pagination/order/match scope, and
+    message + outbox single-transaction atomicity.
+  - `tests/test_moderation.py` (32 collected incl. parametrizations): real
+    `GeminiModerationProvider` with mocked HTTP transport — request framing/
+    schema/header auth (key never in URL/body), timeout/model/base URL
+    configuration, code fence parsing, provider safety blocks, missing key
+    fails closed without network, invalid model output/malformed envelopes/
+    invalid JSON fail closed, transient 429/5xx retries then success, retries
+    exhausted and non-retryable failures fail closed, client error not retried,
+    timeout retried with logs free of key/message, and factory returns the real
+    Gemini provider.
+  - `tests/test_realtime_ws.py` gained
+    `test_ws_delivers_chat_and_leaderboard_and_replays_balls_only`.
+- **Static checks:** `ruff check .` clean; `mypy app` success (no issues in
+  **58 source files**); `ruff check scripts/moderation_smoke.py` clean.
+- **Frontend:** `npm run typecheck` clean, `npm run lint` clean, `npm test --
+  --reporter=dot` → **58 passed** in **9 files** (41 existing + 17 new across
+  `src/test/engagement.test.tsx` and expanded live parser/replay tests);
+  `npm run build` succeeds (142 modules). New tests cover prediction panel
+  states/submission/submitting/accepted/already-submitted/locked/calculating/
+  revealed/error retry/late 409 refresh/WS over transition, leaderboard
+  loading/error/empty/ties/current fan/WS refresh without duplicate rows, chat
+  history/render escaping/older pagination/POST 422/503/429 countdown/POST+WS
+  id de-duplication/reconnect catch-up/offline state, and chat/leaderboard
+  event parsing and replay dispatch.
+- **Docker rebuild and live stack (2026-12-22):** rebuilt backend, outbox,
+  simulator and frontend images; recreated services; all six containers report
+  `healthy`. Backend entrypoint log records
+  `Running upgrade 0002_cricket -> 0003_predictions_chat`. Through Nginx on
+  `http://127.0.0.1:5173`: `GET /api/health` → `200 {"status":"ok"}`;
+  `GET /api/matches/demo/leaderboard` → `200` empty persisted leaderboard;
+  `GET /api/matches/demo/chat?limit=5` → `200` empty history;
+  `GET /api/matches/demo/predictions` without token → `401`.
+- **50-client WebSocket probe** (`scripts/websocket_load_test.py` against the
+  rebuilt Docker stack through Nginx on 2026-12-22, default 60 s window):
+  50/50 clients connected and ready; 25 persisted deliveries in ground truth;
+  1,300 ball frames, 50 `stream_ready` frames; **0 missing, 0 duplicate
+  ball frames, 0 out-of-order, 0 raw gaps, 0 disconnects**; live
+  persistence-to-client latency (1,200 samples) **p50 0.113 s, p95 0.157 s,
+  max 0.168 s**; all live samples ≤ 1.000 s → **RESULT: PASS**.
+- **Real-key Gemini smoke test:** not executed (no real key available on this
+  machine). Only the protected missing-key behavior of
+  `scripts/moderation_smoke.py` was verified. No AI output or real moderation
+  verdict is claimed.
+
+### Phase 4 known limitations (honest notes)
+
+- **Real Gemini moderation smoke unrun:** the Gemini provider is covered by
+  deterministic unit tests with mocked HTTP responses and by fail-closed API
+  tests, but no live network call was made with a real `GEMINI_API_KEY` here.
+  In production/local Docker without a key, `POST /api/matches/demo/chat`
+  correctly returns `503` until `GEMINI_API_KEY` is configured. Run
+  `scripts/moderation_smoke.py` with a real key before claiming live AI
+  moderation operation.
+- **Rate-limit accounting:** every structurally valid POST for an existing
+  match consumes a slot after auth, including moderation rejections and
+  provider-failure attempts; a user can hit `429` sooner if rejected messages
+  count. This is intentional and documented.
+- **Synchronous moderation latency:** chat POST waits for the moderation call
+  (configurable timeout + retries); it never blocks ball scoring or the
+  WebSocket ball feed, but a slow provider can delay chat sends up to the
+  timeout/retry budget before returning 503.
+- **Live-only non-ball events:** `chat` and `leaderboard` outbox events carry
+  no replayable `seq`; after reconnect they are recovered through REST
+  (`GET /chat`, `GET /leaderboard`, `GET /predictions`). At-least-once outbox
+  delivery can duplicate frames; chat de-duplicates by message id and
+  leaderboard refresh is idempotent.
+- **Leaderboard scope:** rankings aggregate all persisted scored predictions
+  across the match's cycles (no per-cycle filter in the API/UI yet); only fans
+  with at least one scored prediction appear. Prediction state returns the 50
+  newest current-cycle rows in `history`; `total_points` is match-cumulative.
+- **Prediction open-over model:** the open over is derived from persisted
+  innings projection/over presence; a match with no live innings returns
+  `unavailable` (`open_over: null`). There is no editing/deleting predictions.
+- **No real-key browser chat session was exercised**; frontend behavior was
+  verified by 58 Vitest/Testing Library tests and the live-stack REST checks
+  above, plus the rebuilt production bundle served by Nginx.
+- Phase 1–3.1 limitations remain as listed in their sections (simplified
+  cricket rules, at-least-once realtime, localStorage token, local HTTP-only
+  stack, no CI/E2E, etc.).
+
+## Next move — Phase 5 approval required
+
+Phase 5 scope (not started): grounded AI commentary, Ask the Match and innings
+summaries with deterministic labelled fallbacks and async AI workers (chat
+moderation was delivered in Phase 4). No Phase 5 code or models exist yet.
+
+**Awaiting explicit developer approval before writing any Phase 5 code or
+pushing the Phase 4 commit.**

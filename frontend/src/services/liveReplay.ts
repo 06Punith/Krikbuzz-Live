@@ -1,4 +1,4 @@
-import type { BallItem } from "../types/api";
+import type { BallItem, ChatMessageItem } from "../types/api";
 import type {
   BallEvent,
   LifecycleEvent,
@@ -11,6 +11,8 @@ export interface MatchReplayHooks {
   onLiveBall: (event: BallEvent) => void;
   onReplayedBall: (ball: BallItem) => void;
   onLifecycle: (event: LifecycleEvent) => void;
+  onChat?: (message: ChatMessageItem) => void;
+  onLeaderboard?: () => void;
   onRecoveryChange?: (recovering: boolean) => void;
   onRecoveryComplete?: () => void;
   onRecoveryError?: (error: unknown) => void;
@@ -76,6 +78,18 @@ export class MatchReplayController {
 
   ingest(event: MatchRealtimeEvent): void {
     if (this.disposed) return;
+    // Chat and leaderboard events are non-sequenced live notifications. They
+    // are applied immediately and never participate in ball gap recovery.
+    if (event.type === "chat") {
+      if (event.message.match_id !== this.matchId) return;
+      this.hooks.onChat?.(event.message);
+      return;
+    }
+    if (event.type === "leaderboard") {
+      if (event.match_id !== this.matchId) return;
+      this.hooks.onLeaderboard?.();
+      return;
+    }
     if (event.match_id !== this.matchId) return;
     if (event.type === "stream_ready") {
       // The marker reports the server's replayed head after subscribing. If

@@ -71,6 +71,56 @@ describe("MatchReplayController", () => {
     expect(fetchBallsAfter).not.toHaveBeenCalled();
   });
 
+  it("dispatches chat and leaderboard events without touching ball sequencing", () => {
+    const fetchBallsAfter = vi.fn(async () => []);
+    const chat: string[] = [];
+    let leaderboard = 0;
+    const lifecycle: LifecycleEvent[] = [];
+    const controller = new MatchReplayController("demo", 2, {
+      fetchBallsAfter,
+      onLiveBall: vi.fn(),
+      onReplayedBall: vi.fn(),
+      onLifecycle: (event) => lifecycle.push(event),
+      onChat: (message) => chat.push(message.id),
+      onLeaderboard: () => {
+        leaderboard += 1;
+      },
+    });
+
+    controller.ingest({
+      type: "chat",
+      message: {
+        id: "msg-1",
+        match_id: "demo",
+        user: { name: "Test Fan" },
+        text: "Hello",
+        created_at: "2026-12-21T10:05:00Z",
+      },
+    });
+    controller.ingest({
+      type: "chat",
+      message: {
+        id: "msg-other",
+        match_id: "other",
+        user: { name: "Someone" },
+        text: "Elsewhere",
+        created_at: "2026-12-21T10:05:00Z",
+      },
+    });
+    controller.ingest({ type: "leaderboard", match_id: "demo" });
+    controller.ingest({ type: "leaderboard", match_id: "other" });
+
+    expect(chat).toEqual(["msg-1"]);
+    expect(leaderboard).toBe(1);
+    expect(lifecycle).toEqual([]);
+    expect(controller.lastAppliedSeq).toBe(2);
+    expect(fetchBallsAfter).not.toHaveBeenCalled();
+
+    // Ball sequencing resumes normally after non-ball notifications.
+    controller.ingest(makeBallEvent(3));
+    expect(controller.lastAppliedSeq).toBe(3);
+  });
+
   it("buffers the gap and later live events, replays REST ascending, drains without duplicates", async () => {
     let resolveFetch: ((balls: BallItem[]) => void) | null = null;
     const fetchSince: number[] = [];

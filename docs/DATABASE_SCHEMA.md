@@ -1,6 +1,6 @@
-# Krikbuzz Live — Database Schema (Phases 2–3)
+# Krikbuzz Live — Database Schema (Phases 2–4)
 
-Last updated: **2026-12-21**
+Last updated: **2026-12-22**
 
 PostgreSQL 16 is the durable source of truth. SQLAlchemy 2 (async) models live in
 `backend/app/models/` and every schema change ships as a committed Alembic
@@ -10,6 +10,8 @@ migration in `backend/migrations/versions/`.
 - `0002_cricket` — cricket scoring tables listed below (Phase 2).
 - Phase 3 adds no migration: the outbox publisher and WebSocket replay build on
   the existing `outbox_events` table and now set `published_at`.
+- `0003_predictions_chat` — `predictions`, `prediction_scores`, `chat_messages`
+  (Phase 4), plus extended outbox event types and nullable `outbox_events.cycle_id`.
 
 Apply migrations with `alembic upgrade head` from `backend/` (the backend Docker
 entrypoint does this automatically). Tests create and migrate a separate
@@ -25,12 +27,21 @@ erDiagram
     matches ||--o{ outbox_events : "transactional outbox"
     match_cycles ||--o{ innings : "two innings per cycle"
     match_cycles ||--o{ balls : "cycle deliveries"
-    match_cycles ||--o{ outbox_events : "cycle events"
+    match_cycles ||--o{ outbox_events : "cycle events (nullable)"
     teams ||--o{ players : "11 players each"
     teams ||--o{ innings : "bats/bowls"
     innings ||--o{ balls : "delivery history"
     players ||--o{ balls : "on-strike / non-striker / bowler / dismissed"
     balls ||--o| outbox_events : "at most one ball event"
+    users ||--o{ predictions : "submits"
+    matches ||--o{ predictions : "prediction scope"
+    match_cycles ||--o{ predictions : "cycle predictions"
+    innings ||--o{ predictions : "innings predictions"
+    predictions ||--o| prediction_scores : "scored once"
+    users ||--o{ prediction_scores : "earns points"
+    matches ||--o{ prediction_scores : "leaderboard scope"
+    users ||--o{ chat_messages : "authors"
+    matches ||--o{ chat_messages : "accepted chat history"
 ```
 
 The `demo` match keeps id `demo` across every cycle; `match_cycles.cycle_number`
@@ -221,10 +232,10 @@ re-published on retry) and preserves per-match order.
 |---|---|---|
 | `id` | `bigint` | Identity primary key |
 | `match_id` | `varchar(64)` FK → `matches.id` | `ON DELETE CASCADE`; indexed `ix_outbox_events_match_id` |
-| `cycle_id` | `uuid` FK → `match_cycles.id` | `ON DELETE CASCADE` |
+| `cycle_id` | `uuid` FK → `match_cycles.id` | Nullable since `0003_predictions_chat` (e.g. chat for a match with no live cycle); `ON DELETE CASCADE` |
 | `ball_id` | `uuid` FK → `balls.id` | Nullable; `ON DELETE CASCADE`; unique `uq_outbox_events_ball_id` |
 | `seq` | `bigint` | Nullable; matches `balls.seq` for delivery/innings-completion events |
-| `event_type` | `varchar(32)` | CHECK the six event types below |
+| `event_type` | `varchar(32)` | CHECK the eight event types below (`chat` and `leaderboard` added in `0003_predictions_chat`) |
 | `payload` | `jsonb` | Event payload |
 | `created_at` | `timestamptz` | Server default `now()` |
 | `published_at` | `timestamptz` | Nullable; set by the Phase 3 outbox publisher after Redis publish succeeds (batch commit marks all rows; failure rolls back marks) |
@@ -244,8 +255,10 @@ Publication and replay notes:
   `seq > since` in ascending `seq` (exact payloads published live), then streams
   live events from Redis. On live delivery the server and clients skip
   `ball` events with `seq <= lastSeq` (at-least-once duplicate tolerance).
-- Lifecycle event types carry `seq = NULL`; they are forwarded live but are not
-  replayed by the WebSocket endpoint.
+- Lifecycle, `chat` and `leaderboard` event types carry `seq = NULL`; they are
+  forwarded live but are not replayed by the WebSocket endpoint (ball replay
+  selects only `event_type = 'ball' AND seq > since`). Chat and leaderboard
+  state is recovered through REST after reconnect.
 
 Event types:
 
@@ -257,13 +270,166 @@ Event types:
 | `ball` | Ball id | Ball `seq` | Every persisted delivery (unique per ball) |
 | `innings_completed` | `NULL` | Completing ball `seq` | An innings ends (10 wickets, 20 overs or target reached) |
 | `cycle_completed` | `NULL` | `NULL` | Second innings ends and the cycle is finalized |
+| `chat` | `NULL` | `NULL` | An accepted, moderated chat message is persisted (same transaction) |
+| `leaderboard` | `NULL` | `NULL` | An over is settled and at least one prediction was scored (same transaction as delivery/innings completion or reconcile) |
 
 Ball events include `type: "ball"`, `match_id`, cycle/innings ids and numbers,
 `seq`, over/delivery positions, player ids, run/extra/wicket fields and the
 post-ball score projection. Lifecycle payloads carry cycle/innings/result
-details. The unique `ball_id` constraint prevents duplicate ball events; the
-new-ball insert, projection update, outbox rows and any next-innings/next-cycle
-rows are committed atomically.
+details. Phase 4 payload shapes:
+
+- `chat`: `{"type":"chat","message":{"id":..., "match_id":..., "user":{"name":...},
+  "text":..., "created_at":...}}` (same object returned by `POST /chat` and
+  included in `GET /chat` history).
+- `leaderboard`: `{"type":"leaderboard","match_id":"demo"}` (notification; the
+  client re-queries persisted `GET /leaderboard`).
+
+The unique `ball_id` constraint prevents duplicate ball events; the new-ball
+insert, projection update, outbox rows, prediction settlement and any
+next-innings/next-cycle rows are committed atomically. Accepted chat
+persistence and its `chat` outbox row share one transaction; a failed/rolled
+back chat never emits an event. Ordering is strictly by `outbox_events.id`
+within a match regardless of event type.
+
+## Tables added in `0003_predictions_chat` (Phase 4)
+
+### `predictions`
+
+One locked run-bucket prediction per fan for an upcoming over.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `uuid` PK | |
+| `user_id` | `uuid` FK → `users.id` | `ON DELETE CASCADE`; authenticated fan |
+| `match_id` | `varchar(64)` FK → `matches.id` | `ON DELETE CASCADE` |
+| `cycle_id` | `uuid` FK → `match_cycles.id` | `ON DELETE CASCADE` |
+| `innings_id` | `uuid` FK → `innings.id` | `ON DELETE CASCADE` |
+| `innings_number` | `smallint` | CHECK `1` or `2` |
+| `over_number` | `smallint` | CHECK `1..20` |
+| `bucket` | `varchar(5)` | CHECK `0-5`, `6-10`, `11+` |
+| `created_at` | `timestamptz` | Server default `now()` |
+| `settled_at` | `timestamptz` | Nullable; set when the over is scored |
+
+Constraints and indexes:
+
+- `uq_predictions_user_match_cycle_innings_over` on `(user_id, match_id,
+  cycle_id, innings_number, over_number)` — one prediction per fan per over;
+  concurrent duplicate submissions are also serialized by the shared `matches`
+  row lock and this unique constraint is the backstop.
+- CHECK constraints on bucket, innings number and over range.
+- `ix_predictions_match_innings_over` on `(match_id, innings_id, over_number)`
+  and `ix_predictions_user_match_created` on `(user_id, match_id, created_at)`.
+
+Submission rules enforced by the service (`prediction_service.py`): the fan
+must be authenticated; only the next upcoming over derived from persisted live
+innings/ball state is accepted; started/past/future/wrong-innings/duplicate
+requests are conflicts (HTTP `409`); the match row is locked `FOR UPDATE`
+before validation so submissions serialize against delivery writers.
+
+### `prediction_scores`
+
+Immutable settlement result; exactly one row per scored prediction.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `uuid` PK | |
+| `prediction_id` | `uuid` FK → `predictions.id` | `ON DELETE CASCADE`; unique |
+| `user_id` | `uuid` FK → `users.id` | `ON DELETE CASCADE` |
+| `match_id` | `varchar(64)` FK → `matches.id` | `ON DELETE CASCADE` |
+| `cycle_id` | `uuid` FK → `match_cycles.id` | `ON DELETE CASCADE` |
+| `innings_id` | `uuid` FK → `innings.id` | `ON DELETE CASCADE` |
+| `innings_number` | `smallint` | `1` or `2` |
+| `over_number` | `smallint` | `1..20` |
+| `predicted_bucket` | `varchar(5)` | CHECK `0-5`/`6-10`/`11+` |
+| `actual_runs` | `integer` | CHECK `>= 0`; sum of all `balls.total_runs` in the over (extras included) |
+| `actual_bucket` | `varchar(5)` | CHECK `0-5`/`6-10`/`11+` |
+| `points` | `smallint` | CHECK `0`, `3` or `10` |
+| `is_exact` | `boolean` | True only for exact bucket (10 points) |
+| `is_correct` | `boolean` | CHECK `is_correct = (points > 0)` |
+| `scored_at` | `timestamptz` | Server default `now()` |
+
+Constraints and indexes:
+
+- `uq_prediction_scores_prediction_id` on `prediction_id` — exactly-once score
+  row per prediction.
+- `uq_prediction_scores_fan_over` on `(match_id, cycle_id, innings_number,
+  over_number, user_id)` — second idempotency backstop per fan/over.
+- `points_valid` CHECK `points IN (0, 3, 10)` and
+  `exact_points_consistent`: `(is_exact = true AND points = 10) OR
+  (is_exact = false AND points IN (0, 3))`; `correct_points_consistent`:
+  `is_correct = (points > 0)`.
+- Bucket value checks, `actual_runs >= 0`.
+- `ix_prediction_scores_match_user` on `(match_id, user_id)` and
+  `ix_prediction_scores_match_points` on `(match_id, points)`.
+
+Scoring and settlement rules:
+
+- Buckets: `0-5` (0–5 runs), `6-10` (6–10 runs), `11+` (11 or more).
+- Points: exact bucket **10**, adjacent bucket **3**, otherwise **0**;
+  `is_correct` is true for exact or adjacent (any positive score).
+- Settlement runs inside the delivery transaction when an over completes (6th
+  legal ball) or when the innings completes on a terminal partial over after at
+  least one delivery; actual over runs sum every `balls.total_runs` row for that
+  innings/over, including wides/no-balls/byes/leg-byes.
+- On settlement each unscored prediction gets a `prediction_scores` row and
+  `predictions.settled_at`; a `leaderboard` outbox row is inserted in the same
+  transaction only when `scored_predictions > 0`.
+- `reconcile_unsettled_predictions` is an idempotent crash-safety net invoked
+  by delivery writes and GET predictions/leaderboard: it identifies pending
+  prediction groups whose over is complete (6 legal balls, or a completed
+  innings with at least one delivery in the over), locks the match row only
+  when completed pending work exists, re-checks, and settles/scored emitted
+  leaderboard events exactly once (unique constraints remain the final guard).
+- Leaderboard reads aggregate `prediction_scores` joined to `users.name` only;
+  equal total points share a SQL `RANK()` competition rank and rows are
+  deterministically ordered by `(total_points DESC, exact_predictions DESC,
+  correct_predictions DESC, name ASC, user_id ASC)`. Accuracy is
+  `round(correct * 100 / made, 2)` (`0` when made is 0).
+
+### `chat_messages`
+
+Accepted fan chat messages only; rejected or failed moderation attempts are
+never persisted.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `uuid` PK | Also used as the realtime message id for de-duplication |
+| `match_id` | `varchar(64)` FK → `matches.id` | `ON DELETE CASCADE` |
+| `user_id` | `uuid` FK → `users.id` | `ON DELETE CASCADE`; server-side authenticated author, never from body |
+| `display_name` | `varchar(80)` | Snapshot of the author's name at send time |
+| `text` | `varchar(280)` | Sanitized message; CHECK `char_length(text) BETWEEN 1 AND 280` |
+| `moderation_status` | `varchar(16)` | Default `accepted`; CHECK `moderation_status = 'accepted'` |
+| `moderation_category` | `varchar(64)` | Nullable; provider category |
+| `moderation_reason` | `varchar(500)` | Nullable; provider reason (not exposed in public API) |
+| `created_at` | `timestamptz` | Server default `now()`; UTC |
+
+Constraints and indexes:
+
+- CHECK `text_length_valid` (1..280) and `moderation_status_valid`
+  (`accepted` only).
+- `ix_chat_messages_match_created` on `(match_id, created_at, id)` supports
+  history and cursor pagination; `ix_chat_messages_user_created` on
+  `(user_id, created_at)`.
+
+Chat write path and rate limit (outside PostgreSQL durable state but enforced
+before persistence):
+
+- `POST /api/matches/:id/chat` requires auth; body only `{text}`; input is
+  sanitized (CRLF/CR/LF/tab → space, control characters removed, whitespace
+  collapsed) and length validated 1..280 before the handler proceeds. The
+  response/public shape is `{id, match_id, user:{name}, text, created_at}`.
+- Redis atomic Lua sliding-window limiter key `rl:chat:<user_id>` defaults to
+  5 messages per rolling 10 seconds (`CHAT_RATE_LIMIT_*`); fail-open is
+  disabled, so Redis failure returns `503` before moderation. The 6th attempt
+  returns `429` with numeric `Retry-After`. The limiter runs **before**
+  moderation, so moderation-rejected attempts consume slots (documented and
+  tested). Rejected messages (HTTP `422`) and moderation-unavailable failures
+  (HTTP `503`, including missing Gemini key) are never inserted and never emit
+  outbox events.
+- Accepted persistence inserts the `chat_messages` row and its `chat`
+  `outbox_events` row in one transaction with the match's live cycle id (or
+  `NULL` if no live cycle exists). The existing outbox publisher publishes the
+  payload live over Redis Pub/Sub/WS; history is served from PostgreSQL.
 
 ## Table from Phase 1
 
@@ -273,16 +439,13 @@ timestamps. Authorization reloads this row on every authenticated request.
 
 ## Planned tables (later phases, not yet created)
 
-`predictions`, `prediction_scores`, `chat_messages`, `ai_jobs`, `ai_commentary`,
-`innings_summaries`, `push_subscriptions`.
+`ai_jobs`, `ai_commentary`, `innings_summaries`, `push_subscriptions`.
 
 Planned invariants (not yet implemented):
 
-- One prediction per `(user_id, match_id, cycle, innings, over_number)`.
-- One scoring row per prediction (`prediction_id` unique), exactly-once
-  settlement when an over completes.
 - One commentary row per ball (`ball_id` unique); one innings summary per innings.
-- Server-side authorization and moderation state in PostgreSQL.
+- Async grounded AI jobs/results with deterministic labelled fallbacks.
+- Web Push subscriptions and delivery state in PostgreSQL.
 
 ## Replay and verification
 
@@ -297,3 +460,15 @@ Integration tests independently replay persisted rows with
 exact agreement with persisted `innings` projections, API scorecards and API
 stats, including extras, wickets, run-outs, maidens, economy-rate figures and
 fall of wickets.
+
+Phase 4 integration tests (`backend/tests/test_predictions.py`,
+`test_chat.py`, `test_moderation.py`, `test_realtime_ws.py`) run against the
+real migrated `krikbuzz_test` PostgreSQL database and Redis DB 15. They verify
+prediction uniqueness/conflict handling, shared match-row-lock serialization
+against delivery writes, exact settlement scores with extras, idempotent
+re-scoring attempts and reconcile recovery, terminal partial-over settlement,
+deterministic leaderboard ranking/tie-break/accuracy, chat sanitization and
+one-transaction message + outbox atomicity, moderation fail-closed behavior,
+atomic per-user rate limiting including concurrent requests, and WS delivery
+of live chat/leaderboard events with balls-only `seq` replay. Real-key Gemini
+smoke remains unrun on this machine; no real AI verdict is claimed.

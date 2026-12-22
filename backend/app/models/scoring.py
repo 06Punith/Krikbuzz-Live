@@ -281,7 +281,8 @@ class OutboxEvent(Base):
         UniqueConstraint("ball_id", name="uq_outbox_events_ball_id"),
         CheckConstraint(
             "event_type IN ('match_started', 'cycle_started', 'cycle_completed', "
-            "'innings_started', 'innings_completed', 'ball')",
+            "'innings_started', 'innings_completed', 'ball', 'chat', "
+            "'leaderboard')",
             name="event_type_valid",
         ),
         Index("ix_outbox_events_match_seq", "match_id", "seq"),
@@ -301,10 +302,10 @@ class OutboxEvent(Base):
         nullable=False,
         index=True,
     )
-    cycle_id: Mapped[uuid.UUID] = mapped_column(
+    cycle_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("match_cycles.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
     )
     ball_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),

@@ -235,3 +235,86 @@ export interface AdminOverview {
   environment: string;
   server_time_utc: string;
 }
+
+export type PredictionBucket = "0-5" | "6-10" | "11+";
+export type PredictionStatus = "pending" | "scored";
+export type PredictionOpenState = "open" | "submitted" | "unavailable";
+
+export interface PredictionRequest {
+  innings: number;
+  over: number;
+  bucket: PredictionBucket;
+}
+
+export interface PredictionItem {
+  id: string;
+  match_id: string;
+  cycle_id: string;
+  cycle_number: number;
+  innings_id: string;
+  innings_number: number;
+  over_number: number;
+  bucket: PredictionBucket;
+  status: PredictionStatus;
+  points: number | null;
+  is_exact: boolean | null;
+  is_correct: boolean | null;
+  actual_runs: number | null;
+  actual_bucket: string | null;
+  created_at: string;
+  scored_at: string | null;
+}
+
+export interface PredictionStateResponse {
+  match_id: string;
+  cycle_id: string | null;
+  cycle_number: number | null;
+  innings_id: string | null;
+  innings_number: number | null;
+  open_over: number | null;
+  open_over_state: PredictionOpenState;
+  my_prediction: PredictionItem | null;
+  last_settled: PredictionItem | null;
+  history: PredictionItem[];
+  total_points: number;
+}
+
+export interface LeaderboardEntry {
+  rank: number;
+  user_id: string;
+  name: string;
+  total_points: number;
+  predictions_made: number;
+  exact_predictions: number;
+  correct_predictions: number;
+  accuracy: number;
+}
+
+export interface LeaderboardResponse {
+  match_id: string;
+  entries: LeaderboardEntry[];
+  total: number;
+  limit: number | null;
+  offset: number;
+  current_user: LeaderboardEntry | null;
+}
+
+export interface ChatMessageInput {
+  text: string;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  match_id: string;
+  user: {
+    name: string;
+  };
+  text: string;
+  created_at: string;
+}
+
+export interface ChatHistoryResponse {
+  messages: ChatMessageItem[];
+  limit: number;
+  has_more: boolean;
+}

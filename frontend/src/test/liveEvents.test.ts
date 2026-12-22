@@ -53,6 +53,62 @@ describe("parseMatchRealtimeEvent", () => {
     ).toBeNull();
   });
 
+  it("parses live chat and leaderboard events and rejects invalid payloads", () => {
+    const chat = {
+      type: "chat",
+      message: {
+        id: "msg-1",
+        match_id: "demo",
+        user: { name: "Test Fan" },
+        text: "What an over!",
+        created_at: "2026-12-21T10:05:00Z",
+      },
+    };
+    expect(parseMatchRealtimeEvent(JSON.stringify(chat), "demo")).toEqual(chat);
+    expect(parseMatchRealtimeEvent(JSON.stringify(chat), "other")).toBeNull();
+    expect(
+      parseMatchRealtimeEvent(
+        JSON.stringify({
+          ...chat,
+          message: { ...chat.message, created_at: "not-a-date" },
+        }),
+        "demo",
+      ),
+    ).toBeNull();
+    expect(
+      parseMatchRealtimeEvent(
+        JSON.stringify({
+          ...chat,
+          message: { ...chat.message, user: {} },
+        }),
+        "demo",
+      ),
+    ).toBeNull();
+    expect(
+      parseMatchRealtimeEvent(
+        JSON.stringify({
+          ...chat,
+          message: { ...chat.message, text: "" },
+        }),
+        "demo",
+      ),
+    ).toBeNull();
+
+    const leaderboard = { type: "leaderboard", match_id: "demo" };
+    expect(parseMatchRealtimeEvent(JSON.stringify(leaderboard), "demo")).toEqual(
+      leaderboard,
+    );
+    expect(
+      parseMatchRealtimeEvent(JSON.stringify(leaderboard), "other"),
+    ).toBeNull();
+    expect(
+      parseMatchRealtimeEvent(
+        JSON.stringify({ type: "leaderboard" }),
+        "demo",
+      ),
+    ).toBeNull();
+  });
+
   it("parses stream_ready markers and lifecycle events with match scoping", () => {
     expect(
       parseMatchRealtimeEvent(JSON.stringify(streamReady(2, 5)), "demo"),

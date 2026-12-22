@@ -1,3 +1,5 @@
+import type { ChatMessageItem } from "./api";
+
 export interface BallEventScore {
   total_runs: number;
   wickets: number;
@@ -72,10 +74,24 @@ export interface StreamReadyEvent {
   last_seq: number;
 }
 
+/** Live chat event; the embedded message matches POST /chat response shape. */
+export interface ChatEvent {
+  type: "chat";
+  message: ChatMessageItem;
+}
+
+/** Signals that persisted prediction scores changed and the board must refresh. */
+export interface LeaderboardEvent {
+  type: "leaderboard";
+  match_id: string;
+}
+
 export type MatchRealtimeEvent =
   | BallEvent
   | LifecycleEvent
-  | StreamReadyEvent;
+  | StreamReadyEvent
+  | ChatEvent
+  | LeaderboardEvent;
 
 export type ConnectionStatus =
   | "idle"

@@ -4,6 +4,7 @@ import { ApiError, getErrorMessage } from "../services/api";
 import { matchesApi } from "../services/matches";
 import type {
   BallItem,
+  ChatMessageItem,
   MatchDetail,
   MatchScorecard,
 } from "../types/api";
@@ -83,6 +84,17 @@ function applyNamesToDeliveries(
   return changed ? updated : deliveries;
 }
 
+export interface UseLiveMatchOptions {
+  /** Accepted live chat messages from the replay-safe WebSocket feed. */
+  onChatMessage?: (message: ChatMessageItem) => void;
+  /** Backend persisted new prediction scores; refresh the leaderboard. */
+  onLeaderboardEvent?: () => void;
+  /** Live persisted delivery applied in sequence order. */
+  onLiveBall?: (event: BallEvent) => void;
+  /** Lifecycle event (innings/cycle transitions) from the live feed. */
+  onLifecycleEvent?: () => void;
+}
+
 export interface UseLiveMatchResult {
   phase: SyncPhase;
   errorMessage: string | null;
@@ -111,7 +123,12 @@ export interface UseLiveMatchResult {
  * 4. Scorecard refresh on lifecycle/innings/cycle/recovery changes, guarded
  *    against stale responses rolling live values backwards.
  */
-export function useLiveMatch(matchId: string): UseLiveMatchResult {
+export function useLiveMatch(
+  matchId: string,
+  options: UseLiveMatchOptions = {},
+): UseLiveMatchResult {
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
   const [phase, setPhase] = useState<SyncPhase>("loading");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
@@ -506,6 +523,7 @@ export function useLiveMatch(matchId: string): UseLiveMatchResult {
     if (cycleChanged || missingName) {
       refreshRef.current?.();
     }
+    optionsRef.current.onLiveBall?.(event);
   }, [trackAppliedSeq, trackLatestApplied]);
 
   const handleReplayedBall = useCallback((ball: BallItem) => {
@@ -528,6 +546,7 @@ export function useLiveMatch(matchId: string): UseLiveMatchResult {
 
   const handleLifecycle = useCallback(() => {
     refreshRef.current?.();
+    optionsRef.current.onLifecycleEvent?.();
   }, []);
 
   const handleRecoveryComplete = useCallback(() => {
@@ -547,6 +566,8 @@ export function useLiveMatch(matchId: string): UseLiveMatchResult {
     onLiveBall: handleLiveBall,
     onReplayedBall: handleReplayedBall,
     onLifecycle: handleLifecycle,
+    onChatMessage: (message) => optionsRef.current.onChatMessage?.(message),
+    onLeaderboardEvent: () => optionsRef.current.onLeaderboardEvent?.(),
     onRecoveryComplete: handleRecoveryComplete,
   });
 

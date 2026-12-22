@@ -55,6 +55,25 @@ class Settings(BaseSettings):
     auth_rate_limit_attempts: int = Field(default=10, ge=1, le=1000)
     auth_rate_limit_window_seconds: int = Field(default=60, ge=1, le=86400)
 
+    # Moderated fan chat (Phase 4). Rate limiting counts every attempt that
+    # reaches the chat handler, including attempts later rejected by moderation.
+    chat_rate_limit_messages: int = Field(default=5, ge=1, le=1000)
+    chat_rate_limit_window_seconds: int = Field(default=10, ge=1, le=86400)
+
+    # Real AI moderation provider. The key is required for chat to work; when it
+    # is missing or the provider fails, moderation fails closed with HTTP 503.
+    ai_provider: Literal["gemini"] = "gemini"
+    gemini_api_key: str = ""
+    gemini_model: str = Field(default="gemini-2.0-flash", min_length=1, max_length=120)
+    gemini_api_base_url: str = Field(
+        default="https://generativelanguage.googleapis.com/v1beta",
+        min_length=1,
+        max_length=240,
+    )
+    gemini_timeout_seconds: float = Field(default=8.0, gt=0, le=60)
+    # Additional attempts after the first request on transient failures.
+    gemini_max_retries: int = Field(default=2, ge=0, le=5)
+
     # The simulator must persist a delivery at least every 3 seconds.
     simulator_interval_seconds: float = Field(default=2.5, gt=0, le=3.0)
     simulator_lease_ttl_seconds: float = Field(default=10.0, gt=2.0, le=60.0)

@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 import uvicorn
+from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import select
@@ -43,6 +44,11 @@ from app.services.cricket_engine import DeliverySpec
 from app.simulator.demo_data import DEMO_MATCH_ID
 from tests.cricket_helpers import deliver, deliver_sequence, initialize_demo
 from tests.cricket_reference import replay_innings_reference
+from tests.engagement_helpers import (
+    ScriptedModerationProvider,
+    make_fan,
+    moderation_provider,
+)
 from tests.helpers import create_user_direct
 
 
@@ -959,3 +965,94 @@ async def test_hub_overflow_and_subscribe_failure_cleanup() -> None:
     finally:
         await failed_hub.close()
         await unreachable.aclose()
+
+
+async def test_ws_delivers_chat_and_leaderboard_and_replays_balls_only(
+    ws_base_url: str,
+) -> None:
+    await initialize_demo()
+    _, headers = await make_fan(name="Realtime Fan")
+    # Complete over 1 before connecting; without predictions there is no
+    # leaderboard event, only ball seq 1..6.
+    await deliver_sequence([DeliverySpec() for _ in range(6)])
+    await _drain_outbox()
+
+    provider = ScriptedModerationProvider()
+    with moderation_provider(provider):
+        async with connect(
+            _url(ws_base_url, matchId=DEMO_MATCH_ID, since=6), proxy=None
+        ) as ws:
+            await _sync_live(ws, DEMO_MATCH_ID)
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as ac:
+                chat_response = await ac.post(
+                    f"/api/matches/{DEMO_MATCH_ID}/chat",
+                    json={"text": "What an over!"},
+                    headers=headers,
+                )
+                assert chat_response.status_code == 200, chat_response.text
+                chat = chat_response.json()
+                assert provider.calls == ["What an over!"]
+                assert await _drain_outbox() == 1
+                live_chat = await _recv_json(ws)
+                assert live_chat == {"type": "chat", "message": chat}
+                assert (await _outbox_payloads())[-1] == live_chat
+
+                prediction = await ac.post(
+                    f"/api/matches/{DEMO_MATCH_ID}/predictions",
+                    json={"innings": 1, "over": 2, "bucket": "0-5"},
+                    headers=headers,
+                )
+                assert prediction.status_code == 200, prediction.text
+                await deliver_sequence([DeliverySpec() for _ in range(6)])
+                assert await _drain_outbox() == 7  # Six balls + leaderboard.
+
+                live_events = [await _recv_json(ws) for _ in range(7)]
+                assert [event["type"] for event in live_events] == [
+                    *(["ball"] * 6),
+                    "leaderboard",
+                ]
+                assert [event["seq"] for event in live_events[:6]] == list(range(7, 13))
+                assert live_events[-1] == {
+                    "type": "leaderboard",
+                    "match_id": DEMO_MATCH_ID,
+                }
+                persisted_balls = await _outbox_ball_payloads()
+                assert live_events[:6] == [persisted_balls[seq] for seq in range(7, 13)]
+                assert (await _outbox_payloads())[-1] == live_events[-1]
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(ws.recv(), timeout=0.3)
+
+                board = await ac.get(
+                    f"/api/matches/{DEMO_MATCH_ID}/leaderboard", headers=headers
+                )
+                assert board.status_code == 200
+                assert board.json()["entries"][0]["total_points"] == 10
+
+    # Reconnect with since=0 and ready=1: replay contains every persisted ball
+    # and no chat/leaderboard events; history is recovered through REST.
+    persisted_balls = await _outbox_ball_payloads()
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=0, ready=1), proxy=None
+    ) as ws:
+        replayed: list[dict[str, Any]] = []
+        while True:
+            event = await _recv_json(ws)
+            if event["type"] == "stream_ready":
+                ready_event = event
+                break
+            replayed.append(event)
+        assert [event["type"] for event in replayed] == ["ball"] * 12
+        assert [event["seq"] for event in replayed] == list(range(1, 13))
+        assert replayed == [persisted_balls[seq] for seq in range(1, 13)]
+        assert ready_event["last_seq"] == 12
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), timeout=0.3)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as ac:
+        history = await ac.get(f"/api/matches/{DEMO_MATCH_ID}/chat")
+        assert history.status_code == 200
+        assert [item["id"] for item in history.json()["messages"]] == [chat["id"]]

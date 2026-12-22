@@ -29,6 +29,11 @@ from app.services.cricket_engine import (
     ScoringError,
     apply_delivery,
 )
+from app.services.prediction_service import (
+    add_leaderboard_event,
+    reconcile_unsettled_predictions,
+    settle_over,
+)
 from app.simulator.demo_data import DEMO_MATCH_ID, DEMO_MATCH_NAME, DEMO_TEAMS
 
 DEMO_INIT_LOCK_KEY = 732_001_2026
@@ -208,7 +213,7 @@ def _add_event(
     session: AsyncSession,
     *,
     match_id: str,
-    cycle_id: uuid.UUID,
+    cycle_id: uuid.UUID | None,
     event_type: str,
     payload: dict[str, Any],
     ball_id: uuid.UUID | None = None,
@@ -622,6 +627,10 @@ async def _record_delivery(
             f"current token {match.fencing_token}"
         )
 
+    # Crash-safe resume: settle any completed over whose predictions somehow
+    # missed settlement before recording the next delivery.
+    await reconcile_unsettled_predictions(session, match_id)
+
     teams = await _load_teams(session, match_id)
     if len(teams) != 2:
         raise RuntimeError(f"Match {match_id!r} does not have two teams")
@@ -864,6 +873,34 @@ async def _record_delivery(
             progress=next_progress,
         ),
     )
+
+    over_completed = bool(
+        scored.is_legal and scored.legal_ball_in_over == BALLS_PER_OVER
+    )
+    if over_completed or scored.innings_completed:
+        # Actual over runs include every extra (wides/no-balls count in
+        # total_runs). The ball was just flushed so it is included in the sum.
+        over_runs = int(
+            await session.scalar(
+                select(func.coalesce(func.sum(Ball.total_runs), 0)).where(
+                    Ball.innings_id == innings.id,
+                    Ball.over_number == scored.over_number,
+                )
+            )
+            or 0
+        )
+        settlement = await settle_over(
+            session,
+            match_id=match.id,
+            cycle_id=cycle.id,
+            innings_id=innings.id,
+            innings_number=innings.innings_number,
+            over_number=scored.over_number,
+            actual_runs=over_runs,
+        )
+        if settlement.scored_predictions > 0:
+            # Published through the same transactional outbox after scoring.
+            add_leaderboard_event(session, match_id=match.id, cycle_id=cycle.id)
 
     cycle_completed = False
     new_cycle_number: int | None = None

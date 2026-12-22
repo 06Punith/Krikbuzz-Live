@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getErrorMessage } from "../services/api";
 import { matchesApi } from "../services/matches";
 import { MatchReplayController } from "../services/liveReplay";
-import type { BallItem } from "../types/api";
+import type { BallItem, ChatMessageItem } from "../types/api";
 import type {
   BallEvent,
   LifecycleEvent,
@@ -16,6 +16,8 @@ export interface UseBallReplayOptions {
   onLiveBall: (event: BallEvent) => void;
   onReplayedBall: (ball: BallItem) => void;
   onLifecycle: (event: LifecycleEvent) => void;
+  onChatMessage?: (message: ChatMessageItem) => void;
+  onLeaderboardEvent?: () => void;
   onRecoveryComplete?: () => void;
 }
 
@@ -34,18 +36,24 @@ export function useBallReplay({
   onLiveBall,
   onReplayedBall,
   onLifecycle,
+  onChatMessage,
+  onLeaderboardEvent,
   onRecoveryComplete,
 }: UseBallReplayOptions): UseBallReplayResult {
   const hooksRef = useRef({
     onLiveBall,
     onReplayedBall,
     onLifecycle,
+    onChatMessage,
+    onLeaderboardEvent,
     onRecoveryComplete,
   });
   hooksRef.current = {
     onLiveBall,
     onReplayedBall,
     onLifecycle,
+    onChatMessage,
+    onLeaderboardEvent,
     onRecoveryComplete,
   };
   const controllerRef = useRef<MatchReplayController | null>(null);
@@ -75,6 +83,12 @@ export function useBallReplay({
       },
       onLifecycle: (event) => {
         hooksRef.current.onLifecycle(event);
+      },
+      onChat: (message) => {
+        hooksRef.current.onChatMessage?.(message);
+      },
+      onLeaderboard: () => {
+        hooksRef.current.onLeaderboardEvent?.();
       },
       onRecoveryChange: (value) => {
         setRecovering(value);

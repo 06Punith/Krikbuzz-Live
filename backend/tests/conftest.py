@@ -22,6 +22,10 @@ os.environ["CORS_ORIGINS"] = '["http://localhost:5173","http://127.0.0.1:5173"]'
 os.environ["AUTH_RATE_LIMIT_ATTEMPTS"] = "10"
 os.environ["AUTH_RATE_LIMIT_WINDOW_SECONDS"] = "60"
 os.environ["TRUST_PROXY_HEADERS"] = "false"
+os.environ["CHAT_RATE_LIMIT_MESSAGES"] = "5"
+os.environ["CHAT_RATE_LIMIT_WINDOW_SECONDS"] = "10"
+# Tests inject a deterministic moderation provider; never call real Gemini.
+os.environ["GEMINI_API_KEY"] = ""
 # Redis Pub/Sub channels are global across logical databases; use a separate
 # prefix so the test suite never receives live events from the dev stack.
 os.environ["REALTIME_CHANNEL_PREFIX"] = "krikbuzz-test:match"
@@ -93,7 +97,8 @@ async def clean_state(migrated_database):
     async with get_engine().begin() as connection:
         await connection.execute(
             text(
-                "TRUNCATE TABLE users, outbox_events, balls, innings, players, "
+                "TRUNCATE TABLE users, outbox_events, chat_messages, "
+                "prediction_scores, predictions, balls, innings, players, "
                 "teams, match_cycles, matches RESTART IDENTITY CASCADE"
             )
         )

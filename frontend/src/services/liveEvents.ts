@@ -2,6 +2,8 @@ import type {
   BallEvent,
   BallEventScore,
   BallInningsState,
+  ChatEvent,
+  LeaderboardEvent,
   LifecycleEvent,
   LifecycleEventType,
   MatchRealtimeEvent,
@@ -194,6 +196,47 @@ function parseLifecycleEvent(
   return event;
 }
 
+function parseChatEvent(
+  value: Record<string, unknown>,
+  expectedMatchId: string | undefined,
+): ChatEvent | null {
+  const message = value.message;
+  if (!isRecord(message)) return null;
+  if (
+    !isNonEmptyString(message.id) ||
+    !isNonEmptyString(message.match_id) ||
+    (expectedMatchId !== undefined && message.match_id !== expectedMatchId) ||
+    !isNonEmptyString(message.text) ||
+    !isNonEmptyString(message.created_at) ||
+    Number.isNaN(Date.parse(message.created_at))
+  ) {
+    return null;
+  }
+  const user = message.user;
+  if (!isRecord(user) || !isNonEmptyString(user.name)) return null;
+  return {
+    type: "chat",
+    message: {
+      id: message.id,
+      match_id: message.match_id,
+      user: { name: user.name },
+      text: message.text,
+      created_at: message.created_at,
+    },
+  };
+}
+
+function parseLeaderboardEvent(
+  value: Record<string, unknown>,
+  expectedMatchId: string | undefined,
+): LeaderboardEvent | null {
+  if (!isNonEmptyString(value.match_id)) return null;
+  if (expectedMatchId !== undefined && value.match_id !== expectedMatchId) {
+    return null;
+  }
+  return { type: "leaderboard", match_id: value.match_id };
+}
+
 /**
  * Parse and validate one live WebSocket frame. Malformed, unknown or
  * cross-match payloads return null so the caller can ignore them safely.
@@ -215,6 +258,10 @@ export function parseMatchRealtimeEvent(
   if (type === "ball") return parseBallEvent(decoded, expectedMatchId);
   if (type === "stream_ready") {
     return parseStreamReady(decoded, expectedMatchId);
+  }
+  if (type === "chat") return parseChatEvent(decoded, expectedMatchId);
+  if (type === "leaderboard") {
+    return parseLeaderboardEvent(decoded, expectedMatchId);
   }
   if (isLifecycleType(type)) {
     return parseLifecycleEvent(decoded, expectedMatchId);
