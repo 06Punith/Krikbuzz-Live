@@ -2,9 +2,15 @@ import { describe, expect, it, vi } from "vitest";
 
 import { MatchReplayController } from "../services/liveReplay";
 import { ApiError } from "../services/api";
-import type { BallItem } from "../types/api";
+import type { BallItem, CommentaryItem, InningsSummaryItem } from "../types/api";
 import type { BallEvent, LifecycleEvent } from "../types/realtime";
-import { makeBallEvent, makeBallItem, streamReady } from "./liveFixtures";
+import {
+  makeBallEvent,
+  makeBallItem,
+  makeCommentaryEvent,
+  makeSummaryEvent,
+  streamReady,
+} from "./liveFixtures";
 
 function createHarness(
   initialSeq: number,
@@ -119,6 +125,35 @@ describe("MatchReplayController", () => {
     // Ball sequencing resumes normally after non-ball notifications.
     controller.ingest(makeBallEvent(3));
     expect(controller.lastAppliedSeq).toBe(3);
+  });
+
+  it("dispatches commentary and summary events without touching ball sequencing", () => {
+    const fetchBallsAfter = vi.fn(async () => []);
+    const commentary: CommentaryItem[] = [];
+    const summaries: InningsSummaryItem[] = [];
+    const lifecycle: LifecycleEvent[] = [];
+    const controller = new MatchReplayController("demo", 2, {
+      fetchBallsAfter,
+      onLiveBall: vi.fn(),
+      onReplayedBall: vi.fn(),
+      onLifecycle: (event) => lifecycle.push(event),
+      onCommentary: (item) => commentary.push(item),
+      onInningsSummary: (item) => summaries.push(item),
+    });
+
+    controller.ingest(makeCommentaryEvent(2, { text: "Persisted row" }));
+    controller.ingest(
+      makeCommentaryEvent(3, { match_id: "other", text: "Elsewhere" }),
+    );
+    controller.ingest(makeSummaryEvent({ id: "summary-live" }));
+    controller.ingest(makeSummaryEvent({ id: "summary-other", match_id: "other" }));
+
+    expect(commentary.map((item) => item.text)).toEqual(["Persisted row"]);
+    expect(summaries.map((item) => item.id)).toEqual(["summary-live"]);
+    expect(lifecycle).toEqual([]);
+    expect(controller.lastAppliedSeq).toBe(2);
+    expect(fetchBallsAfter).not.toHaveBeenCalled();
+    expect(controller.isRecovering).toBe(false);
   });
 
   it("buffers the gap and later live events, replays REST ascending, drains without duplicates", async () => {

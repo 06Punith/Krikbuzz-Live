@@ -15,9 +15,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.models.ai import AiJob
 from app.models.match import Match, MatchCycle, Player, Team
 from app.models.scoring import Ball, Innings, OutboxEvent
 from app.services.cricket_engine import (
@@ -228,6 +230,35 @@ def _add_event(
             event_type=event_type,
             payload=payload,
         )
+    )
+
+
+async def _enqueue_ai_job(
+    session: AsyncSession,
+    *,
+    match_id: str,
+    cycle_id: uuid.UUID,
+    kind: str,
+    ball_id: uuid.UUID | None = None,
+    innings_id: uuid.UUID | None = None,
+) -> None:
+    """Queue grounded AI work in the delivery transaction (idempotent).
+
+    The job row is durable PostgreSQL state, so AI work is decoupled from ball
+    persistence/delivery and survives worker crashes. Conflict handling against
+    the partial unique indexes keeps replays/backfills from duplicating jobs.
+    """
+    await session.execute(
+        pg_insert(AiJob)
+        .values(
+            match_id=match_id,
+            cycle_id=cycle_id,
+            ball_id=ball_id,
+            innings_id=innings_id,
+            kind=kind,
+            status="pending",
+        )
+        .on_conflict_do_nothing()
     )
 
 
@@ -966,6 +997,24 @@ async def _record_delivery(
             )
             cycle_completed = True
             new_cycle_number = next_cycle.cycle_number
+
+    # AI jobs share the delivery transaction so no persisted ball can be
+    # missed by a worker crash, while provider latency never blocks delivery.
+    await _enqueue_ai_job(
+        session,
+        match_id=match.id,
+        cycle_id=cycle.id,
+        kind="commentary",
+        ball_id=ball.id,
+    )
+    if scored.innings_completed:
+        await _enqueue_ai_job(
+            session,
+            match_id=match.id,
+            cycle_id=cycle.id,
+            kind="innings_summary",
+            innings_id=innings.id,
+        )
 
     await session.flush()
     return RecordedDelivery(

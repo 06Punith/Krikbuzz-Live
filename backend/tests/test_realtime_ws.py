@@ -42,6 +42,11 @@ from app.realtime.websocket import (
 from app.services.auth_service import issue_access_token, revoke_token
 from app.services.cricket_engine import DeliverySpec
 from app.simulator.demo_data import DEMO_MATCH_ID
+from tests.ai_helpers import (
+    ScriptedGroundedProvider,
+    make_worker,
+    process_all_jobs,
+)
 from tests.cricket_helpers import deliver, deliver_sequence, initialize_demo
 from tests.cricket_reference import replay_innings_reference
 from tests.engagement_helpers import (
@@ -1056,3 +1061,98 @@ async def test_ws_delivers_chat_and_leaderboard_and_replays_balls_only(
         history = await ac.get(f"/api/matches/{DEMO_MATCH_ID}/chat")
         assert history.status_code == 200
         assert [item["id"] for item in history.json()["messages"]] == [chat["id"]]
+
+
+async def test_ws_delivers_live_commentary_and_summary_but_replays_balls_only(
+    ws_base_url: str,
+) -> None:
+    await initialize_demo()
+    await _drain_outbox()  # Lifecycle events; no live client connected yet.
+    provider = ScriptedGroundedProvider()
+    worker = make_worker(provider)
+
+    first = await deliver(DeliverySpec(batter_runs=4))
+    assert await process_all_jobs(worker) == 1
+    assert await _drain_outbox() == 2  # Ball + commentary.
+
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=0, ready=1), proxy=None
+    ) as ws:
+        replayed: list[dict[str, Any]] = []
+        while True:
+            event = await _recv_json(ws)
+            if event["type"] == "stream_ready":
+                ready_event = event
+                break
+            replayed.append(event)
+        assert [item["type"] for item in replayed] == ["ball"]
+        assert replayed[0]["seq"] == first.seq
+        assert ready_event["last_seq"] == 1
+
+        # A new ball and its worker commentary arrive live as separate frames.
+        second = await deliver(DeliverySpec())
+        assert await process_all_jobs(worker) == 1
+        assert await _drain_outbox() == 2
+        ball_event = await _recv_json(ws)
+        commentary_event = await _recv_json(ws)
+        assert ball_event["type"] == "ball"
+        assert ball_event["seq"] == second.seq
+        assert commentary_event["type"] == "commentary"
+        assert commentary_event["match_id"] == DEMO_MATCH_ID
+        assert commentary_event["ball_id"] == str(second.ball_id)
+        assert commentary_event["seq"] == second.seq
+        assert commentary_event["provider"] == "gemini"
+        assert commentary_event["model"] == "scripted-gemini"
+        assert commentary_event["is_fallback"] is False
+        assert commentary_event["text"] == (
+            "Arjun Mehta faced Manoj Kulkarni for 0 run(s); "
+            "Mumbai Mavericks are 4/0 after 0.2 overs."
+        )
+        assert (await _outbox_payloads())[-1] == commentary_event
+
+        # Complete the first innings: every new ball, commentary and the
+        # innings summary stream live in outbox order.
+        await deliver_sequence([DeliverySpec() for _ in range(118)])
+        assert await process_all_jobs(worker) == 119  # 118 commentary + summary.
+        # 118 balls + 118 commentary + summary + innings_completed/started.
+        assert await _drain_outbox() == 239
+        live_events = [await _recv_json(ws) for _ in range(239)]
+        types = [item["type"] for item in live_events]
+        assert types.count("ball") == 118
+        assert types.count("commentary") == 118
+        assert types.count("innings_summary") == 1
+        assert types.count("innings_completed") == 1
+        assert types.count("innings_started") == 1
+        assert [item["seq"] for item in live_events if item["type"] == "ball"] == list(
+            range(3, 121)
+        )
+        summary_event = next(
+            item for item in live_events if item["type"] == "innings_summary"
+        )
+        assert summary_event["match_id"] == DEMO_MATCH_ID
+        assert summary_event["innings_number"] == 1
+        assert summary_event["provider"] == "gemini"
+        assert summary_event["model"] == "scripted-gemini"
+        assert summary_event["is_fallback"] is False
+        assert len(summary_event["highlights"]) == 3
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), timeout=0.3)
+
+    # Replay remains balls-only: AI history is recovered through REST.
+    persisted_balls = await _outbox_ball_payloads()
+    async with connect(
+        _url(ws_base_url, matchId=DEMO_MATCH_ID, since=0, ready=1), proxy=None
+    ) as ws:
+        replayed_after: list[dict[str, Any]] = []
+        while True:
+            event = await _recv_json(ws)
+            if event["type"] == "stream_ready":
+                ready_event = event
+                break
+            replayed_after.append(event)
+        assert [item["type"] for item in replayed_after] == ["ball"] * 120
+        assert [item["seq"] for item in replayed_after] == list(range(1, 121))
+        assert replayed_after == [persisted_balls[seq] for seq in range(1, 121)]
+        assert ready_event["last_seq"] == 120
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), timeout=0.3)

@@ -1,7 +1,11 @@
 import type {
+  AskRequest,
+  AskResponse,
   ChatHistoryResponse,
   ChatMessageInput,
   ChatMessageItem,
+  CommentaryResponse,
+  InningsSummaryResponse,
   LeaderboardResponse,
   PredictionItem,
   PredictionRequest,
@@ -17,6 +21,17 @@ export interface ChatHistoryOptions {
   limit?: number;
   before?: string;
   after?: string;
+  signal?: AbortSignal;
+}
+
+export interface CommentaryHistoryOptions {
+  limit?: number;
+  afterSeq?: number;
+  signal?: AbortSignal;
+}
+
+export interface SummaryHistoryOptions {
+  limit?: number;
   signal?: AbortSignal;
 }
 
@@ -79,6 +94,51 @@ export const engagementApi = {
     signal?: AbortSignal,
   ): Promise<ChatMessageItem> {
     return apiFetch<ChatMessageItem>(`${matchPath(matchId)}/chat`, {
+      method: "POST",
+      body: input,
+      signal,
+    });
+  },
+
+  /**
+   * Persisted grounded commentary is public. Sent without auth so an expired
+   * local session never gets cleared by background history refreshes.
+   */
+  commentary(
+    matchId: string,
+    options: CommentaryHistoryOptions = {},
+  ): Promise<CommentaryResponse> {
+    const params = new URLSearchParams();
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    if (options.afterSeq !== undefined) {
+      params.set("after_seq", String(options.afterSeq));
+    }
+    const query = params.toString();
+    return apiFetch<CommentaryResponse>(
+      `${matchPath(matchId)}/commentary${query ? `?${query}` : ""}`,
+      { auth: false, signal: options.signal },
+    );
+  },
+
+  summaries(
+    matchId: string,
+    options: SummaryHistoryOptions = {},
+  ): Promise<InningsSummaryResponse> {
+    const params = new URLSearchParams();
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    const query = params.toString();
+    return apiFetch<InningsSummaryResponse>(
+      `${matchPath(matchId)}/summaries${query ? `?${query}` : ""}`,
+      { auth: false, signal: options.signal },
+    );
+  },
+
+  askMatch(
+    matchId: string,
+    input: AskRequest,
+    signal?: AbortSignal,
+  ): Promise<AskResponse> {
+    return apiFetch<AskResponse>(`${matchPath(matchId)}/ask`, {
       method: "POST",
       body: input,
       signal,

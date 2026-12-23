@@ -7,7 +7,9 @@ import {
 import {
   initialBalls,
   makeBallEvent,
+  makeCommentaryEvent,
   makeScorecard,
+  makeSummaryEvent,
   streamReady,
 } from "./liveFixtures";
 
@@ -107,6 +109,68 @@ describe("parseMatchRealtimeEvent", () => {
         "demo",
       ),
     ).toBeNull();
+  });
+
+  it("parses grounded commentary and innings summary events and rejects invalid payloads", () => {
+    const commentary = makeCommentaryEvent(4);
+    expect(
+      parseMatchRealtimeEvent(JSON.stringify(commentary), "demo"),
+    ).toEqual(commentary);
+    expect(
+      parseMatchRealtimeEvent(JSON.stringify(commentary), "other"),
+    ).toBeNull();
+
+    const fallbackCommentary = makeCommentaryEvent(5, {
+      provider: "fallback",
+      model: null,
+      is_fallback: true,
+      text: "Deterministic commentary.",
+    });
+    expect(
+      parseMatchRealtimeEvent(JSON.stringify(fallbackCommentary), "demo"),
+    ).toEqual(fallbackCommentary);
+
+    const badCommentary: Array<Record<string, unknown>> = [
+      { ...commentary, seq: 0 },
+      { ...commentary, text: "" },
+      { ...commentary, provider: "mystery" },
+      { ...commentary, model: undefined },
+      { ...commentary, is_fallback: "false" },
+      { ...commentary, created_at: "not-a-date" },
+      { ...commentary, cycle_number: 0 },
+    ];
+    for (const payload of badCommentary) {
+      expect(parseMatchRealtimeEvent(JSON.stringify(payload), "demo")).toBeNull();
+    }
+
+    const summary = makeSummaryEvent();
+    expect(parseMatchRealtimeEvent(JSON.stringify(summary), "demo")).toEqual(
+      summary,
+    );
+    expect(parseMatchRealtimeEvent(JSON.stringify(summary), "other")).toBeNull();
+
+    const fallbackSummary = makeSummaryEvent({
+      id: "summary-fallback",
+      provider: "fallback",
+      model: null,
+      is_fallback: true,
+    });
+    expect(
+      parseMatchRealtimeEvent(JSON.stringify(fallbackSummary), "demo"),
+    ).toEqual(fallbackSummary);
+
+    const badSummary: Array<Record<string, unknown>> = [
+      { ...summary, highlights: [] },
+      { ...summary, highlights: ["ok", ""] },
+      { ...summary, highlights: "not-a-list" },
+      { ...summary, provider: "mystery" },
+      { ...summary, is_fallback: 1 },
+      { ...summary, created_at: "not-a-date" },
+      { ...summary, innings_number: 0 },
+    ];
+    for (const payload of badSummary) {
+      expect(parseMatchRealtimeEvent(JSON.stringify(payload), "demo")).toBeNull();
+    }
   });
 
   it("parses stream_ready markers and lifecycle events with match scoping", () => {

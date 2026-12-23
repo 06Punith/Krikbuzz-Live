@@ -5,6 +5,8 @@ import { matchesApi } from "../services/matches";
 import type {
   BallItem,
   ChatMessageItem,
+  CommentaryItem,
+  InningsSummaryItem,
   MatchDetail,
   MatchScorecard,
 } from "../types/api";
@@ -93,6 +95,10 @@ export interface UseLiveMatchOptions {
   onLiveBall?: (event: BallEvent) => void;
   /** Lifecycle event (innings/cycle transitions) from the live feed. */
   onLifecycleEvent?: () => void;
+  /** Live grounded commentary persisted by the AI worker for one ball. */
+  onCommentary?: (item: CommentaryItem) => void;
+  /** Live grounded innings summary persisted when an innings completes. */
+  onInningsSummary?: (item: InningsSummaryItem) => void;
 }
 
 export interface UseLiveMatchResult {
@@ -568,6 +574,8 @@ export function useLiveMatch(
     onLifecycle: handleLifecycle,
     onChatMessage: (message) => optionsRef.current.onChatMessage?.(message),
     onLeaderboardEvent: () => optionsRef.current.onLeaderboardEvent?.(),
+    onCommentary: (item) => optionsRef.current.onCommentary?.(item),
+    onInningsSummary: (item) => optionsRef.current.onInningsSummary?.(item),
     onRecoveryComplete: handleRecoveryComplete,
   });
 

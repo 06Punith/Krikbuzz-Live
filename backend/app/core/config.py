@@ -83,6 +83,20 @@ class Settings(BaseSettings):
     outbox_poll_interval_seconds: float = Field(default=0.1, gt=0, le=5.0)
     outbox_batch_size: int = Field(default=200, ge=1, le=1000)
     outbox_retry_seconds: float = Field(default=1.0, gt=0, le=30.0)
+
+    # Grounded AI worker (Phase 5). Jobs are claimed with a renewable database
+    # lease; provider failures fall back to labelled deterministic text while
+    # unexpected job errors retry with exponential backoff up to max attempts.
+    ai_worker_poll_interval_seconds: float = Field(default=0.25, gt=0, le=30.0)
+    ai_worker_lease_seconds: float = Field(default=30.0, gt=1.0, le=600.0)
+    ai_worker_retry_seconds: float = Field(default=2.0, gt=0, le=120.0)
+    ai_worker_max_attempts: int = Field(default=3, ge=1, le=20)
+
+    # Ask-the-Match endpoint: per-user rolling-window limiter (Redis, fail
+    # closed) and bounded question length.
+    ask_rate_limit_requests: int = Field(default=10, ge=1, le=1000)
+    ask_rate_limit_window_seconds: int = Field(default=60, ge=1, le=86400)
+    ask_max_question_length: int = Field(default=500, ge=10, le=500)
     # Maximum live events buffered per WebSocket during replay/backpressure.
     websocket_buffer_limit: int = Field(default=1000, ge=1, le=10000)
     # Redis Pub/Sub channels are global per Redis server, so allow a prefix to

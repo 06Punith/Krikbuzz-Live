@@ -1,4 +1,8 @@
-import type { ChatMessageItem } from "./api";
+import type {
+  ChatMessageItem,
+  CommentaryItem,
+  InningsSummaryItem,
+} from "./api";
 
 export interface BallEventScore {
   total_runs: number;
@@ -86,12 +90,24 @@ export interface LeaderboardEvent {
   match_id: string;
 }
 
+/** Live commentary row persisted by the worker for one delivery. */
+export interface CommentaryEvent extends CommentaryItem {
+  type: "commentary";
+}
+
+/** Live innings summary row persisted when an innings completes. */
+export interface InningsSummaryEvent extends InningsSummaryItem {
+  type: "innings_summary";
+}
+
 export type MatchRealtimeEvent =
   | BallEvent
   | LifecycleEvent
   | StreamReadyEvent
   | ChatEvent
-  | LeaderboardEvent;
+  | LeaderboardEvent
+  | CommentaryEvent
+  | InningsSummaryEvent;
 
 export type ConnectionStatus =
   | "idle"

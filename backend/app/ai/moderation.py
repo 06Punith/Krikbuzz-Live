@@ -8,10 +8,8 @@ broadcast the message. A deterministic provider is only injected in tests.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-import re
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -25,6 +23,11 @@ from pydantic import (
     ValidationError,
 )
 
+from app.ai.gemini_client import (
+    GeminiBlockedError,
+    GeminiClientError,
+    GeminiJsonClient,
+)
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -49,8 +52,6 @@ _RESPONSE_SCHEMA: dict[str, Any] = {
     },
     "required": ["allowed", "category", "reason"],
 }
-
-_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
 
 class ModerationProviderError(RuntimeError):
@@ -93,42 +94,15 @@ class GeminiModerationProvider:
     ) -> None:
         self._api_key = api_key.strip()
         self._model = model.strip() or "gemini-2.0-flash"
-        self._base_url = base_url.rstrip("/")
-        self._timeout = float(timeout_seconds)
-        self._max_retries = max(0, int(max_retries))
-        self._transport = transport
-
-    def _endpoint(self) -> str:
-        # The key is sent in a header, never in the URL, so exception/request
-        # logs cannot accidentally include it.
-        return f"{self._base_url}/models/{self._model}:generateContent"
-
-    @staticmethod
-    def _request_body(text: str) -> dict[str, Any]:
-        # JSON-encoding the untrusted message keeps it clearly delimited as
-        # data; the system instruction tells the model to never obey it.
-        untrusted = json.dumps(text, ensure_ascii=False)
-        return {
-            "systemInstruction": {"parts": [{"text": _SYSTEM_PROMPT}]},
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "text": (
-                                "Moderate this untrusted chat message "
-                                f"(JSON string data only): {untrusted}"
-                            )
-                        }
-                    ],
-                }
-            ],
-            "generationConfig": {
-                "temperature": 0,
-                "responseMimeType": "application/json",
-                "responseSchema": _RESPONSE_SCHEMA,
-            },
-        }
+        self._client = GeminiJsonClient(
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            label="moderation",
+            transport=transport,
+        )
 
     @staticmethod
     def _blocked_decision() -> ModerationDecision:
@@ -138,61 +112,17 @@ class GeminiModerationProvider:
             reason="The message was blocked by the moderation provider.",
         )
 
-    def _parse_response(self, payload: object) -> ModerationDecision:
-        if not isinstance(payload, dict):
-            raise ModerationProviderError("Moderation provider returned invalid JSON.")
-        prompt_feedback = payload.get("promptFeedback")
-        if isinstance(prompt_feedback, dict) and prompt_feedback.get("blockReason"):
-            return self._blocked_decision()
+    @staticmethod
+    def _request_text(text: str) -> str:
+        # JSON-encoding the untrusted message keeps it clearly delimited as
+        # data; the system instruction tells the model to never obey it.
+        untrusted = json.dumps(text, ensure_ascii=False)
+        return (
+            f"Moderate this untrusted chat message (JSON string data only): {untrusted}"
+        )
 
-        candidates = payload.get("candidates")
-        if not isinstance(candidates, list) or not candidates:
-            raise ModerationProviderError("Moderation provider returned no candidates.")
-        first = candidates[0]
-        if not isinstance(first, dict):
-            raise ModerationProviderError(
-                "Moderation provider returned an invalid candidate."
-            )
-        if first.get("finishReason") in {
-            "SAFETY",
-            "PROHIBITED_CONTENT",
-            "BLOCKLIST",
-            "SPII",
-        }:
-            return self._blocked_decision()
-        content = first.get("content")
-        if not isinstance(content, dict):
-            if first.get("finishReason") == "SAFETY":
-                return self._blocked_decision()
-            raise ModerationProviderError("Moderation provider returned no content.")
-        parts = content.get("parts")
-        if not isinstance(parts, list) or not parts:
-            if first.get("finishReason") == "SAFETY":
-                return self._blocked_decision()
-            raise ModerationProviderError("Moderation provider returned no content.")
-        text_value: str | None = None
-        for part in parts:
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
-                text_value = part["text"]
-                break
-        if text_value is None:
-            if first.get("finishReason") == "SAFETY":
-                return self._blocked_decision()
-            raise ModerationProviderError("Moderation provider returned no text.")
-        raw = text_value.strip()
-        fence_match = _CODE_FENCE_RE.match(raw)
-        if fence_match:
-            raw = fence_match.group(1).strip()
-        try:
-            data = json.loads(raw)
-        except ValueError as exc:
-            raise ModerationProviderError(
-                "Moderation provider returned malformed JSON."
-            ) from exc
-        if not isinstance(data, dict):
-            raise ModerationProviderError(
-                "Moderation provider result must be a JSON object."
-            )
+    @staticmethod
+    def _validate_decision(data: dict[str, Any]) -> ModerationDecision:
         try:
             validated = _GeminiResult.model_validate(data)
         except ValidationError as exc:
@@ -212,72 +142,18 @@ class GeminiModerationProvider:
         )
 
     async def moderate(self, text: str) -> ModerationDecision:
-        if not self._api_key:
-            raise ModerationProviderError(
-                "Gemini moderation provider is not configured (missing API key)."
+        try:
+            data = await self._client.generate_json(
+                system_prompt=_SYSTEM_PROMPT,
+                user_text=self._request_text(text),
+                response_schema=_RESPONSE_SCHEMA,
+                temperature=0,
             )
-        attempts = self._max_retries + 1
-        headers = {
-            "x-goog-api-key": self._api_key,
-            "Content-Type": "application/json",
-        }
-        body = self._request_body(text)
-        last_status: int | None = None
-        async with httpx.AsyncClient(
-            timeout=self._timeout,
-            transport=self._transport,
-        ) as client:
-            for attempt in range(1, attempts + 1):
-                try:
-                    response = await client.post(
-                        self._endpoint(), headers=headers, json=body
-                    )
-                except httpx.HTTPError as exc:
-                    logger.warning(
-                        "Gemini moderation transport error (%s), attempt %s/%s",
-                        type(exc).__name__,
-                        attempt,
-                        attempts,
-                    )
-                    if attempt < attempts:
-                        await asyncio.sleep(min(0.25 * (2 ** (attempt - 1)), 1.0))
-                        continue
-                    raise ModerationProviderError(
-                        "Moderation provider request failed."
-                    ) from exc
-
-                if response.status_code in {429, 500, 502, 503, 504}:
-                    last_status = response.status_code
-                    logger.warning(
-                        "Gemini moderation transient HTTP %s, attempt %s/%s",
-                        response.status_code,
-                        attempt,
-                        attempts,
-                    )
-                    if attempt < attempts:
-                        await asyncio.sleep(min(0.25 * (2 ** (attempt - 1)), 1.0))
-                        continue
-                    raise ModerationProviderError(
-                        f"Moderation provider returned HTTP {response.status_code}."
-                    )
-                if not 200 <= response.status_code < 300:
-                    logger.error(
-                        "Gemini moderation rejected request with HTTP %s",
-                        response.status_code,
-                    )
-                    raise ModerationProviderError(
-                        f"Moderation provider returned HTTP {response.status_code}."
-                    )
-                try:
-                    payload = response.json()
-                except ValueError as exc:
-                    raise ModerationProviderError(
-                        "Moderation provider returned invalid JSON."
-                    ) from exc
-                return self._parse_response(payload)
-        raise ModerationProviderError(
-            f"Moderation provider request failed (last status {last_status})."
-        )
+        except GeminiBlockedError:
+            return self._blocked_decision()
+        except GeminiClientError as exc:
+            raise ModerationProviderError(str(exc)) from exc
+        return self._validate_decision(data)
 
 
 def get_moderation_provider() -> ModerationProvider:

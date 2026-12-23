@@ -4,17 +4,27 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { engagementApi } from "../services/engagement";
 import { getErrorMessage } from "../services/api";
 import type {
+  AskResponse,
   ChatMessageItem,
+  CommentaryItem,
+  InningsSummaryItem,
   PredictionItem,
   PredictionRequest,
   PredictionStateResponse,
 } from "../types/api";
 import type { BallEvent } from "../types/realtime";
+import {
+  mergeCommentary,
+  mergeInningsSummaries,
+} from "../utils/ai";
 import { mergeChatMessages } from "../utils/engagement";
 
 const PREDICTIONS_KEY = "predictions";
 const LEADERBOARD_KEY = "leaderboard";
 const CHAT_PAGE_SIZE = 50;
+const COMMENTARY_PAGE_SIZE = 100;
+const COMMENTARY_RESYNC_LIMIT = 200;
+const SUMMARY_PAGE_SIZE = 20;
 
 /**
  * Fan engagement orchestration for the match centre:
@@ -265,11 +275,247 @@ export function useMatchEngagement(matchId: string, token: string | null) {
     [token, refreshPredictions],
   );
 
+  // ---- Grounded AI commentary and innings summaries (history + live) ----
+  const [commentaryItems, setCommentaryItems] = useState<CommentaryItem[]>([]);
+  const [commentaryLoading, setCommentaryLoading] = useState(true);
+  const [commentaryError, setCommentaryError] = useState<string | null>(null);
+  const commentaryGenerationRef = useRef(0);
+
+  const [summaryItems, setSummaryItems] = useState<InningsSummaryItem[]>([]);
+  const [summariesLoading, setSummariesLoading] = useState(true);
+  const [summariesError, setSummariesError] = useState<string | null>(null);
+  const summariesGenerationRef = useRef(0);
+
+  useEffect(() => {
+    commentaryGenerationRef.current += 1;
+    const generation = commentaryGenerationRef.current;
+    const controller = new AbortController();
+    setCommentaryItems([]);
+    setCommentaryError(null);
+    setCommentaryLoading(true);
+    if (!matchId) {
+      setCommentaryLoading(false);
+      return () => controller.abort();
+    }
+    engagementApi
+      .commentary(matchId, {
+        limit: COMMENTARY_PAGE_SIZE,
+        signal: controller.signal,
+      })
+      .then((response) => {
+        if (
+          generation !== commentaryGenerationRef.current ||
+          controller.signal.aborted ||
+          response.match_id !== matchId
+        ) {
+          return;
+        }
+        setCommentaryItems((previous) =>
+          mergeCommentary(previous, response.commentary),
+        );
+        setCommentaryError(null);
+      })
+      .catch((error: unknown) => {
+        if (
+          generation !== commentaryGenerationRef.current ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
+        if (error instanceof DOMException && error.name === "AbortError") {
+          return;
+        }
+        setCommentaryError(getErrorMessage(error));
+      })
+      .finally(() => {
+        if (generation !== commentaryGenerationRef.current || controller.signal.aborted) {
+          return;
+        }
+        setCommentaryLoading(false);
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [matchId]);
+
+  useEffect(() => {
+    summariesGenerationRef.current += 1;
+    const generation = summariesGenerationRef.current;
+    const controller = new AbortController();
+    setSummaryItems([]);
+    setSummariesError(null);
+    setSummariesLoading(true);
+    if (!matchId) {
+      setSummariesLoading(false);
+      return () => controller.abort();
+    }
+    engagementApi
+      .summaries(matchId, { limit: SUMMARY_PAGE_SIZE, signal: controller.signal })
+      .then((response) => {
+        if (
+          generation !== summariesGenerationRef.current ||
+          controller.signal.aborted ||
+          response.match_id !== matchId
+        ) {
+          return;
+        }
+        setSummaryItems((previous) =>
+          mergeInningsSummaries(previous, response.summaries),
+        );
+        setSummariesError(null);
+      })
+      .catch((error: unknown) => {
+        if (
+          generation !== summariesGenerationRef.current ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
+        if (error instanceof DOMException && error.name === "AbortError") {
+          return;
+        }
+        setSummariesError(getErrorMessage(error));
+      })
+      .finally(() => {
+        if (generation !== summariesGenerationRef.current || controller.signal.aborted) {
+          return;
+        }
+        setSummariesLoading(false);
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [matchId]);
+
+  const retryCommentary = useCallback(async () => {
+    if (!matchId) return;
+    const generation = commentaryGenerationRef.current;
+    setCommentaryLoading(true);
+    setCommentaryError(null);
+    try {
+      const response = await engagementApi.commentary(matchId, {
+        limit: COMMENTARY_PAGE_SIZE,
+      });
+      if (generation !== commentaryGenerationRef.current) return;
+      if (response.match_id === matchId) {
+        setCommentaryItems((previous) =>
+          mergeCommentary(previous, response.commentary),
+        );
+      }
+    } catch (error) {
+      if (generation !== commentaryGenerationRef.current) return;
+      setCommentaryError(getErrorMessage(error));
+    } finally {
+      if (generation === commentaryGenerationRef.current) {
+        setCommentaryLoading(false);
+      }
+    }
+  }, [matchId]);
+
+  const retrySummaries = useCallback(async () => {
+    if (!matchId) return;
+    const generation = summariesGenerationRef.current;
+    setSummariesLoading(true);
+    setSummariesError(null);
+    try {
+      const response = await engagementApi.summaries(matchId, {
+        limit: SUMMARY_PAGE_SIZE,
+      });
+      if (generation !== summariesGenerationRef.current) return;
+      if (response.match_id === matchId) {
+        setSummaryItems((previous) =>
+          mergeInningsSummaries(previous, response.summaries),
+        );
+      }
+    } catch (error) {
+      if (generation !== summariesGenerationRef.current) return;
+      setSummariesError(getErrorMessage(error));
+    } finally {
+      if (generation === summariesGenerationRef.current) {
+        setSummariesLoading(false);
+      }
+    }
+  }, [matchId]);
+
+  const resyncCommentary = useCallback(async () => {
+    if (!matchId) return;
+    const generation = commentaryGenerationRef.current;
+    try {
+      const response = await engagementApi.commentary(matchId, {
+        limit: COMMENTARY_RESYNC_LIMIT,
+      });
+      if (
+        generation !== commentaryGenerationRef.current ||
+        response.match_id !== matchId
+      ) {
+        return;
+      }
+      setCommentaryItems((previous) =>
+        mergeCommentary(previous, response.commentary),
+      );
+      setCommentaryError(null);
+    } catch {
+      // Reconnect resync is best-effort; live and existing rows stay visible.
+    }
+  }, [matchId]);
+
+  const resyncSummaries = useCallback(async () => {
+    if (!matchId) return;
+    const generation = summariesGenerationRef.current;
+    try {
+      const response = await engagementApi.summaries(matchId, {
+        limit: SUMMARY_PAGE_SIZE,
+      });
+      if (
+        generation !== summariesGenerationRef.current ||
+        response.match_id !== matchId
+      ) {
+        return;
+      }
+      setSummaryItems((previous) =>
+        mergeInningsSummaries(previous, response.summaries),
+      );
+      setSummariesError(null);
+    } catch {
+      // Reconnect resync is best-effort; live and existing rows stay visible.
+    }
+  }, [matchId]);
+
+  const addLiveCommentary = useCallback(
+    (item: CommentaryItem) => {
+      if (!matchId || item.match_id !== matchId) return;
+      setCommentaryItems((previous) => mergeCommentary(previous, [item]));
+    },
+    [matchId],
+  );
+
+  const addLiveInningsSummary = useCallback(
+    (item: InningsSummaryItem) => {
+      if (!matchId || item.match_id !== matchId) return;
+      setSummaryItems((previous) => mergeInningsSummaries(previous, [item]));
+    },
+    [matchId],
+  );
+
+  const askMatch = useCallback(
+    (question: string, signal?: AbortSignal): Promise<AskResponse> =>
+      engagementApi.askMatch(matchId, { question }, signal),
+    [matchId],
+  );
+
   const onRealtimeLive = useCallback(() => {
     void resyncChat();
+    void resyncCommentary();
+    void resyncSummaries();
     refreshLeaderboard();
     refreshPredictions();
-  }, [resyncChat, refreshLeaderboard, refreshPredictions]);
+  }, [
+    resyncChat,
+    resyncCommentary,
+    resyncSummaries,
+    refreshLeaderboard,
+    refreshPredictions,
+  ]);
 
   return {
     predictionsQuery,
@@ -287,11 +533,26 @@ export function useMatchEngagement(matchId: string, token: string | null) {
       loadOlder: loadOlderChat,
       sendMessage: sendChatMessage,
     },
+    commentary: {
+      items: commentaryItems,
+      loading: commentaryLoading,
+      error: commentaryError,
+      retry: retryCommentary,
+    },
+    summaries: {
+      items: summaryItems,
+      loading: summariesLoading,
+      error: summariesError,
+      retry: retrySummaries,
+    },
+    askMatch,
     liveHandlers: {
       onChatMessage: addLiveChatMessage,
       onLeaderboardEvent,
       onLiveBall,
       onLifecycleEvent,
+      onCommentary: addLiveCommentary,
+      onInningsSummary: addLiveInningsSummary,
       onRealtimeLive,
     },
   };

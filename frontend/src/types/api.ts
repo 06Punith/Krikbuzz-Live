@@ -318,3 +318,64 @@ export interface ChatHistoryResponse {
   limit: number;
   has_more: boolean;
 }
+
+export type AiProvider = "gemini" | "fallback";
+
+export interface CommentaryItem {
+  id: string;
+  match_id: string;
+  cycle_id: string;
+  cycle_number: number;
+  ball_id: string;
+  innings_id: string;
+  innings_number: number;
+  over_number: number;
+  delivery_in_over: number;
+  seq: number;
+  text: string;
+  provider: AiProvider;
+  model: string | null;
+  is_fallback: boolean;
+  created_at: string;
+}
+
+export interface CommentaryResponse {
+  match_id: string;
+  commentary: CommentaryItem[];
+  limit: number;
+  has_more: boolean;
+}
+
+export interface InningsSummaryItem {
+  id: string;
+  match_id: string;
+  cycle_id: string;
+  cycle_number: number;
+  innings_id: string;
+  innings_number: number;
+  highlights: string[];
+  provider: AiProvider;
+  model: string | null;
+  is_fallback: boolean;
+  created_at: string;
+}
+
+export interface InningsSummaryResponse {
+  match_id: string;
+  summaries: InningsSummaryItem[];
+  limit: number;
+}
+
+export interface AskRequest {
+  question: string;
+}
+
+export interface AskResponse {
+  match_id: string;
+  question: string;
+  answer: string;
+  intent: string | null;
+  provider: AiProvider;
+  is_fallback: boolean;
+  refused: boolean;
+}

@@ -1,4 +1,9 @@
-import type { BallItem, ChatMessageItem } from "../types/api";
+import type {
+  BallItem,
+  ChatMessageItem,
+  CommentaryItem,
+  InningsSummaryItem,
+} from "../types/api";
 import type {
   BallEvent,
   LifecycleEvent,
@@ -13,6 +18,8 @@ export interface MatchReplayHooks {
   onLifecycle: (event: LifecycleEvent) => void;
   onChat?: (message: ChatMessageItem) => void;
   onLeaderboard?: () => void;
+  onCommentary?: (item: CommentaryItem) => void;
+  onInningsSummary?: (item: InningsSummaryItem) => void;
   onRecoveryChange?: (recovering: boolean) => void;
   onRecoveryComplete?: () => void;
   onRecoveryError?: (error: unknown) => void;
@@ -88,6 +95,18 @@ export class MatchReplayController {
     if (event.type === "leaderboard") {
       if (event.match_id !== this.matchId) return;
       this.hooks.onLeaderboard?.();
+      return;
+    }
+    // Grounded AI rows are persisted asynchronously by the worker and have no
+    // ball sequence. They are applied immediately and never trigger gap replay.
+    if (event.type === "commentary") {
+      if (event.match_id !== this.matchId) return;
+      this.hooks.onCommentary?.(event);
+      return;
+    }
+    if (event.type === "innings_summary") {
+      if (event.match_id !== this.matchId) return;
+      this.hooks.onInningsSummary?.(event);
       return;
     }
     if (event.match_id !== this.matchId) return;

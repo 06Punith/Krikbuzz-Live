@@ -31,6 +31,13 @@ x-backend-env: &backend-env
   OUTBOX_POLL_INTERVAL_SECONDS: ${OUTBOX_POLL_INTERVAL_SECONDS:-0.1}
   OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-200}
   OUTBOX_RETRY_SECONDS: ${OUTBOX_RETRY_SECONDS:-1}
+  AI_WORKER_POLL_INTERVAL_SECONDS: ${AI_WORKER_POLL_INTERVAL_SECONDS:-0.25}
+  AI_WORKER_LEASE_SECONDS: ${AI_WORKER_LEASE_SECONDS:-30}
+  AI_WORKER_RETRY_SECONDS: ${AI_WORKER_RETRY_SECONDS:-2}
+  AI_WORKER_MAX_ATTEMPTS: ${AI_WORKER_MAX_ATTEMPTS:-3}
+  ASK_RATE_LIMIT_REQUESTS: ${ASK_RATE_LIMIT_REQUESTS:-10}
+  ASK_RATE_LIMIT_WINDOW_SECONDS: ${ASK_RATE_LIMIT_WINDOW_SECONDS:-60}
+  ASK_MAX_QUESTION_LENGTH: ${ASK_MAX_QUESTION_LENGTH:-500}
   WEBSOCKET_BUFFER_LIMIT: ${WEBSOCKET_BUFFER_LIMIT:-1000}
   REALTIME_CHANNEL_PREFIX: ${REALTIME_CHANNEL_PREFIX:-krikbuzz:match}
 
@@ -181,20 +188,33 @@ services:
     networks:
       - krikbuzz
 
-  # Phase 5: dedicated AI worker.
+  # Phase 5: dedicated grounded AI worker (commentary + innings summaries).
   ai-worker:
-    profiles: ["workers"]
     build:
       context: .
       dockerfile: Dockerfile.backend
     restart: unless-stopped
-    command: ["python", "-m", "app.workers.ai_worker"]
+    entrypoint: ["python", "-m", "app.workers.ai_worker"]
     environment: *backend-env
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, redis; assert redis.from_url(os.environ['REDIS_URL'], socket_timeout=2).exists('krikbuzz:ai:heartbeat')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
     networks:
       - krikbuzz
 

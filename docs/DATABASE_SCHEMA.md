@@ -1,6 +1,6 @@
-# Krikbuzz Live — Database Schema (Phases 2–4)
+# Krikbuzz Live — Database Schema (Phases 2–5)
 
-Last updated: **2026-12-22**
+Last updated: **2026-12-23**
 
 PostgreSQL 16 is the durable source of truth. SQLAlchemy 2 (async) models live in
 `backend/app/models/` and every schema change ships as a committed Alembic
@@ -12,6 +12,10 @@ migration in `backend/migrations/versions/`.
   the existing `outbox_events` table and now set `published_at`.
 - `0003_predictions_chat` — `predictions`, `prediction_scores`, `chat_messages`
   (Phase 4), plus extended outbox event types and nullable `outbox_events.cycle_id`.
+- `0004_grounded_ai` — `ai_jobs`, `ai_commentary`, `innings_summaries`
+  (Phase 5), extended outbox event types (`commentary`, `innings_summary`) and
+  an idempotent `ON CONFLICT DO NOTHING` backfill of pending AI jobs for
+  pre-Phase-5 balls and completed innings.
 
 Apply migrations with `alembic upgrade head` from `backend/` (the backend Docker
 entrypoint does this automatically). Tests create and migrate a separate
@@ -42,6 +46,14 @@ erDiagram
     matches ||--o{ prediction_scores : "leaderboard scope"
     users ||--o{ chat_messages : "authors"
     matches ||--o{ chat_messages : "accepted chat history"
+    matches ||--o{ ai_jobs : "AI work queue"
+    match_cycles ||--o{ ai_jobs : "cycle jobs"
+    balls ||--o{ ai_jobs : "commentary job"
+    innings ||--o{ ai_jobs : "summary job"
+    matches ||--o{ ai_commentary : "grounded commentary"
+    balls ||--o| ai_commentary : "at most one commentary"
+    matches ||--o{ innings_summaries : "grounded summaries"
+    innings ||--o| innings_summaries : "at most one summary"
 ```
 
 The `demo` match keeps id `demo` across every cycle; `match_cycles.cycle_number`
@@ -235,7 +247,7 @@ re-published on retry) and preserves per-match order.
 | `cycle_id` | `uuid` FK → `match_cycles.id` | Nullable since `0003_predictions_chat` (e.g. chat for a match with no live cycle); `ON DELETE CASCADE` |
 | `ball_id` | `uuid` FK → `balls.id` | Nullable; `ON DELETE CASCADE`; unique `uq_outbox_events_ball_id` |
 | `seq` | `bigint` | Nullable; matches `balls.seq` for delivery/innings-completion events |
-| `event_type` | `varchar(32)` | CHECK the eight event types below (`chat` and `leaderboard` added in `0003_predictions_chat`) |
+| `event_type` | `varchar(32)` | CHECK the ten event types below (`chat` and `leaderboard` added in `0003_predictions_chat`; `commentary` and `innings_summary` added in `0004_grounded_ai`) |
 | `payload` | `jsonb` | Event payload |
 | `created_at` | `timestamptz` | Server default `now()` |
 | `published_at` | `timestamptz` | Nullable; set by the Phase 3 outbox publisher after Redis publish succeeds (batch commit marks all rows; failure rolls back marks) |
@@ -255,10 +267,13 @@ Publication and replay notes:
   `seq > since` in ascending `seq` (exact payloads published live), then streams
   live events from Redis. On live delivery the server and clients skip
   `ball` events with `seq <= lastSeq` (at-least-once duplicate tolerance).
-- Lifecycle, `chat` and `leaderboard` event types carry `seq = NULL`; they are
-  forwarded live but are not replayed by the WebSocket endpoint (ball replay
-  selects only `event_type = 'ball' AND seq > since`). Chat and leaderboard
-  state is recovered through REST after reconnect.
+- Lifecycle, `chat`, `leaderboard`, `commentary` and `innings_summary` event
+  types carry `seq = NULL` (only the ball and innings-completion events carry
+  the ball `seq`); they are forwarded live but are not replayed by the
+  WebSocket endpoint (ball replay selects only `event_type = 'ball' AND
+  seq > since`). Chat and leaderboard state is recovered through REST after
+  reconnect; commentary and innings summaries are recovered through
+  `GET /api/matches/:id/commentary` and `GET /api/matches/:id/summaries`.
 
 Event types:
 
@@ -272,6 +287,8 @@ Event types:
 | `cycle_completed` | `NULL` | `NULL` | Second innings ends and the cycle is finalized |
 | `chat` | `NULL` | `NULL` | An accepted, moderated chat message is persisted (same transaction) |
 | `leaderboard` | `NULL` | `NULL` | An over is settled and at least one prediction was scored (same transaction as delivery/innings completion or reconcile) |
+| `commentary` | `NULL` | `NULL` (payload carries the ball `seq`) | `ai-worker` persists a grounded commentary row (same fenced transaction as `ai_commentary`) |
+| `innings_summary` | `NULL` | `NULL` | `ai-worker` persists a grounded innings summary (same fenced transaction as `innings_summaries`) |
 
 Ball events include `type: "ball"`, `match_id`, cycle/innings ids and numbers,
 `seq`, over/delivery positions, player ids, run/extra/wicket fields and the
@@ -283,6 +300,20 @@ details. Phase 4 payload shapes:
   included in `GET /chat` history).
 - `leaderboard`: `{"type":"leaderboard","match_id":"demo"}` (notification; the
   client re-queries persisted `GET /leaderboard`).
+
+Phase 5 payload shapes (flattened persisted row fields, `ball_id = NULL`,
+`seq = NULL` on the outbox row):
+
+- `commentary`: `{"type":"commentary","id":...,"match_id":...,"cycle_id":...,
+  "cycle_number":...,"ball_id":...,"innings_id":...,"innings_number":...,
+  "over_number":...,"delivery_in_over":...,"seq":<ball seq>,"text":...,
+  "provider":"gemini"|"fallback","model":...|null,"is_fallback":...,
+  "created_at":...}` (same item shape returned by `GET /commentary`).
+- `innings_summary`: `{"type":"innings_summary","id":...,"match_id":...,
+  "cycle_id":...,"cycle_number":...,"innings_id":...,"innings_number":...,
+  "highlights":[three strings],"provider":"gemini"|"fallback",
+  "model":...|null,"is_fallback":...,"created_at":...}` (same item shape
+  returned by `GET /summaries`).
 
 The unique `ball_id` constraint prevents duplicate ball events; the new-ball
 insert, projection update, outbox rows, prediction settlement and any
@@ -431,6 +462,126 @@ before persistence):
   `NULL` if no live cycle exists). The existing outbox publisher publishes the
   payload live over Redis Pub/Sub/WS; history is served from PostgreSQL.
 
+## Tables added in `0004_grounded_ai` (Phase 5)
+
+### `ai_jobs`
+
+Durable background queue for grounded AI work. Jobs are inserted in the same
+transaction as the scoring state change (one `commentary` job per ball, one
+`innings_summary` job per completed innings) and drained by the separate
+`ai-worker` process with a renewable database lease; ball delivery never waits
+for AI.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `bigint` | Identity PK |
+| `match_id` | `varchar(64)` FK → `matches.id` | `ON DELETE CASCADE` |
+| `cycle_id` | `uuid` FK → `match_cycles.id` | `ON DELETE CASCADE` |
+| `ball_id` | `uuid` FK → `balls.id` | Nullable; `ON DELETE CASCADE`; set only for `commentary` jobs |
+| `innings_id` | `uuid` FK → `innings.id` | Nullable; `ON DELETE CASCADE`; set only for `innings_summary` jobs |
+| `kind` | `varchar(24)` | CHECK `commentary` / `innings_summary` |
+| `status` | `varchar(16)` | Default `pending`; CHECK `pending`, `processing`, `completed`, `failed` |
+| `attempts` | `smallint` | Default `0`; CHECK `>= 0`; incremented on each claim |
+| `available_at` | `timestamptz` | Server default `now()`; retry backoff / eligibility time |
+| `locked_at` | `timestamptz` | Nullable; set on claim and renewed while the provider call runs; acts as the fencing token for result persistence |
+| `last_error` | `varchar(500)` | Nullable; safe error class/summary for failed attempts |
+| `created_at` / `updated_at` | `timestamptz` | UTC, server defaults. |
+
+Constraints and indexes:
+
+- CHECK `kind_valid` (`commentary`/`innings_summary`), `status_valid`
+  (`pending`/`processing`/`completed`/`failed`), `attempts_non_negative`
+  (`attempts >= 0`) and `target_consistent`:
+  `(kind = 'commentary' AND ball_id IS NOT NULL AND innings_id IS NULL) OR
+  (kind = 'innings_summary' AND innings_id IS NOT NULL AND ball_id IS NULL)`.
+- Unique partial index `uq_ai_jobs_commentary_ball` on `ball_id` WHERE
+  `kind = 'commentary'` — at most one commentary job per ball.
+- Unique partial index `uq_ai_jobs_innings_summary` on `innings_id` WHERE
+  `kind = 'innings_summary'` — at most one summary job per innings.
+- Claim index `ix_ai_jobs_claim` on `(status, available_at, id)`;
+  `ix_ai_jobs_match_created` on `(match_id, created_at)`.
+
+Worker lease/fencing and retry rules:
+
+- Claim: `FOR UPDATE SKIP LOCKED` on due `pending` rows (or expired
+  `processing` leases), set `status = 'processing'`, increment `attempts`, set
+  `locked_at`; renew the lease while the provider call runs outside any
+  database transaction.
+- Expired `processing` jobs are reclaimable; expired jobs at/above
+  `AI_WORKER_MAX_ATTEMPTS` become `failed` using
+  `coalesce(last_error, <lease-expired error>)`.
+- Provider/missing-key/invalid-output failures settle immediately as labelled
+  deterministic fallback (no retries). Unexpected job errors record
+  `last_error`, set `available_at` with exponential backoff from
+  `AI_WORKER_RETRY_SECONDS`, and become `failed` after
+  `AI_WORKER_MAX_ATTEMPTS`.
+- Result persistence requires `status = 'processing'` and the matching
+  `locked_at` token, so a stale worker cannot overwrite a reclaimed job;
+  result row + outbox event are written in that one fenced transaction.
+- Idempotent: unique result constraints (`ai_commentary.ball_id`,
+  `innings_summaries.innings_id`), unique partial job indexes and
+  `ON CONFLICT DO NOTHING` prevent duplicate rows/events even when a completed
+  or conflicting job is reprocessed.
+
+Backfill: `0004_grounded_ai` inserts pending `commentary` jobs for all
+pre-existing `balls` and pending `innings_summary` jobs for all completed
+`innings`, using `ON CONFLICT DO NOTHING` so re-running is safe with the unique
+partial indexes. The worker drains this backlog asynchronously (with no key
+these settle as labelled fallbacks). Downgrade drops the AI tables and removes
+`commentary`/`innings_summary` outbox rows before restoring the eight-type
+CHECK.
+
+### `ai_commentary`
+
+Persisted grounded commentary; at most one row per ball.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `uuid` PK | |
+| `match_id` | `varchar(64)` FK → `matches.id` | `ON DELETE CASCADE` |
+| `cycle_id` | `uuid` FK → `match_cycles.id` | `ON DELETE CASCADE` |
+| `ball_id` | `uuid` FK → `balls.id` | `ON DELETE CASCADE`; unique (`uq_ai_commentary_ball_id`) |
+| `innings_id` | `uuid` FK → `innings.id` | `ON DELETE CASCADE` |
+| `innings_number`, `over_number`, `delivery_in_over` | `smallint` | Copied from the ball for efficient read models |
+| `seq` | `bigint` | Ball `seq` (global identity); ordering/cursor column |
+| `text` | `varchar(700)` | CHECK `char_length(text) BETWEEN 1 AND 700` |
+| `provider` | `varchar(24)` | CHECK `gemini` / `fallback` |
+| `model` | `varchar(120)` | Nullable; set for real provider output, `NULL` for fallback |
+| `is_fallback` | `boolean` | Default `false`; `true` for deterministic fallback text |
+| `created_at` | `timestamptz` | Server default `now()` |
+
+Index `ix_ai_commentary_match_seq` on `(match_id, seq)` serves ascending
+history and `after_seq` cursor reads. Provider/missing-key/invalid-output paths
+always store `provider = 'fallback'`, `is_fallback = true`, `model = NULL` —
+fallback text is never labelled as Gemini output.
+
+### `innings_summaries`
+
+Persisted grounded summary for a completed innings; at most one row per
+innings.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `uuid` PK | |
+| `match_id` | `varchar(64)` FK → `matches.id` | `ON DELETE CASCADE` |
+| `cycle_id` | `uuid` FK → `match_cycles.id` | `ON DELETE CASCADE` |
+| `innings_id` | `uuid` FK → `innings.id` | `ON DELETE CASCADE`; unique (`uq_innings_summaries_innings_id`) |
+| `innings_number` | `smallint` | `1` or `2` |
+| `highlights` | `jsonb` | Array of three grounded highlight strings; CHECK `jsonb_array_length(highlights) = 3` |
+| `provider` | `varchar(24)` | CHECK `gemini` / `fallback` |
+| `model` | `varchar(120)` | Nullable; `NULL` for fallback |
+| `is_fallback` | `boolean` | Default `false` |
+| `created_at` | `timestamptz` | Server default `now()` |
+
+Index `ix_innings_summaries_match_created` on `(match_id, created_at)` serves
+newest-first summary history. Highlights are validated as three distinct
+grounded statements before persistence or fallback construction.
+
+Ask-the-Match (`POST /api/matches/:id/ask`) does not persist answers: it reads
+persisted match facts through controlled retrieval, uses the same provider and
+validators, and returns grounded answers or labelled deterministic fallbacks /
+fixed refusals in the HTTP response only.
+
 ## Table from Phase 1
 
 `users` — `id` uuid PK, unique lowercase `email varchar(320)`, `name`,
@@ -439,13 +590,11 @@ timestamps. Authorization reloads this row on every authenticated request.
 
 ## Planned tables (later phases, not yet created)
 
-`ai_jobs`, `ai_commentary`, `innings_summaries`, `push_subscriptions`.
+`push_subscriptions`.
 
 Planned invariants (not yet implemented):
 
-- One commentary row per ball (`ball_id` unique); one innings summary per innings.
-- Async grounded AI jobs/results with deterministic labelled fallbacks.
-- Web Push subscriptions and delivery state in PostgreSQL.
+- Web Push subscriptions and delivery state in PostgreSQL (Phase 6).
 
 ## Replay and verification
 
@@ -470,5 +619,20 @@ re-scoring attempts and reconcile recovery, terminal partial-over settlement,
 deterministic leaderboard ranking/tie-break/accuracy, chat sanitization and
 one-transaction message + outbox atomicity, moderation fail-closed behavior,
 atomic per-user rate limiting including concurrent requests, and WS delivery
-of live chat/leaderboard events with balls-only `seq` replay. Real-key Gemini
-smoke remains unrun on this machine; no real AI verdict is claimed.
+of live chat/leaderboard events with balls-only `seq` replay.
+
+Phase 5 tests (`backend/tests/test_ai_grounding.py`,
+`test_ai_provider.py`, `test_ai_api.py` and the extended
+`test_realtime_ws.py`; 74 new collected tests in the 277-test suite) verify
+grounding/validation against persisted facts, deterministic labelled fallbacks
+for every delivery/summary/Ask shape, declared `ai_jobs` enqueue in the
+ball/innings transaction, worker claim/lease/renewal/fencing/retry/backoff and
+idempotent result + outbox persistence, commentary/summaries history ordering
+and bounds, Ask auth/validation/refusal/fallback/per-user rate limiting
+(fail-closed and `429` headers), mocked-HTTP Gemini provider framing and
+failure mapping, and live WS delivery of `commentary`/`innings_summary` frames
+while handshake replay remains balls-only. The test database truncation
+includes `ai_jobs`, `ai_commentary` and `innings_summaries`. Real-key Gemini
+smoke remains unrun on this machine (no key available); live stack verification
+observed labelled fallback rows only, and no real AI-generated verdict is
+claimed. See `docs/PHASE5_FINAL_VERIFICATION.md`.

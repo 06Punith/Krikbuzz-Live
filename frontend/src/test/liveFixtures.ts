@@ -1,13 +1,20 @@
 import type {
+  AskResponse,
   BallItem,
   BattingLine,
   BowlingLine,
+  CommentaryItem,
   InningsBrief,
   InningsScorecard,
+  InningsSummaryItem,
   MatchDetail,
   MatchScorecard,
 } from "../types/api";
-import type { BallEvent } from "../types/realtime";
+import type {
+  BallEvent,
+  CommentaryEvent,
+  InningsSummaryEvent,
+} from "../types/realtime";
 
 const BATTING_LINES: BattingLine[] = [
   {
@@ -303,5 +310,80 @@ export function streamReady(
     match_id: "demo",
     since,
     last_seq: lastSeq,
+  };
+}
+
+export function makeCommentaryItem(
+  overrides: Partial<CommentaryItem> = {},
+): CommentaryItem {
+  const seq = overrides.seq ?? 1;
+  return {
+    id: `commentary-${seq}`,
+    match_id: "demo",
+    cycle_id: "cycle-1",
+    cycle_number: 1,
+    ball_id: `ball-${seq}`,
+    innings_id: "innings-1",
+    innings_number: 1,
+    over_number: 1,
+    delivery_in_over: seq,
+    seq,
+    text: `Grounded commentary for delivery ${seq}.`,
+    provider: "gemini",
+    model: "scripted-gemini",
+    is_fallback: false,
+    created_at: "2026-12-21T10:01:00Z",
+    ...overrides,
+  };
+}
+
+export function makeCommentaryEvent(
+  seq: number,
+  overrides: Partial<CommentaryItem> = {},
+): CommentaryEvent {
+  return { type: "commentary", ...makeCommentaryItem({ seq, ...overrides }) };
+}
+
+export function makeSummaryItem(
+  overrides: Partial<InningsSummaryItem> = {},
+): InningsSummaryItem {
+  return {
+    id: "summary-1",
+    match_id: "demo",
+    cycle_id: "cycle-1",
+    cycle_number: 1,
+    innings_id: "innings-1",
+    innings_number: 1,
+    highlights: [
+      "Mumbai Mavericks posted 142/10 in 14.2 overs.",
+      "Arjun Mehta top-scored with 58 runs.",
+      "Ajay Deshpande took 3 wickets.",
+    ],
+    provider: "gemini",
+    model: "scripted-gemini",
+    is_fallback: false,
+    created_at: "2026-12-21T10:10:00Z",
+    ...overrides,
+  };
+}
+
+export function makeSummaryEvent(
+  overrides: Partial<InningsSummaryItem> = {},
+): InningsSummaryEvent {
+  return { type: "innings_summary", ...makeSummaryItem(overrides) };
+}
+
+export function makeAskResponse(
+  overrides: Partial<AskResponse> = {},
+): AskResponse {
+  return {
+    match_id: "demo",
+    question: "Who is batting now?",
+    answer: "Arjun Mehta is batting on 5 runs.",
+    intent: "current_batter",
+    provider: "gemini",
+    is_fallback: false,
+    refused: false,
+    ...overrides,
   };
 }

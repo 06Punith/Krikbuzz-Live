@@ -1,8 +1,11 @@
+import type { AiProvider } from "../types/api";
 import type {
   BallEvent,
   BallEventScore,
   BallInningsState,
   ChatEvent,
+  CommentaryEvent,
+  InningsSummaryEvent,
   LeaderboardEvent,
   LifecycleEvent,
   LifecycleEventType,
@@ -237,6 +240,103 @@ function parseLeaderboardEvent(
   return { type: "leaderboard", match_id: value.match_id };
 }
 
+function isProvider(value: unknown): value is AiProvider {
+  return value === "gemini" || value === "fallback";
+}
+
+function isTimestamp(value: unknown): value is string {
+  return (
+    isNonEmptyString(value) && !Number.isNaN(Date.parse(value))
+  );
+}
+
+function parseCommentaryEvent(
+  value: Record<string, unknown>,
+  expectedMatchId: string | undefined,
+): CommentaryEvent | null {
+  if (!isNonEmptyString(value.match_id)) return null;
+  if (expectedMatchId !== undefined && value.match_id !== expectedMatchId) {
+    return null;
+  }
+  if (
+    !isNonEmptyString(value.id) ||
+    !isNonEmptyString(value.cycle_id) ||
+    !isPositiveInt(value.cycle_number) ||
+    !isNonEmptyString(value.ball_id) ||
+    !isNonEmptyString(value.innings_id) ||
+    !isPositiveInt(value.innings_number) ||
+    !isNonNegativeInt(value.over_number) ||
+    !isPositiveInt(value.delivery_in_over) ||
+    !isPositiveInt(value.seq) ||
+    !isNonEmptyString(value.text) ||
+    !isProvider(value.provider) ||
+    !isNullableString(value.model) ||
+    typeof value.is_fallback !== "boolean" ||
+    !isTimestamp(value.created_at)
+  ) {
+    return null;
+  }
+  return {
+    type: "commentary",
+    id: value.id,
+    match_id: value.match_id,
+    cycle_id: value.cycle_id,
+    cycle_number: value.cycle_number,
+    ball_id: value.ball_id,
+    innings_id: value.innings_id,
+    innings_number: value.innings_number,
+    over_number: value.over_number,
+    delivery_in_over: value.delivery_in_over,
+    seq: value.seq,
+    text: value.text,
+    provider: value.provider,
+    model: value.model,
+    is_fallback: value.is_fallback,
+    created_at: value.created_at,
+  };
+}
+
+function parseInningsSummaryEvent(
+  value: Record<string, unknown>,
+  expectedMatchId: string | undefined,
+): InningsSummaryEvent | null {
+  if (!isNonEmptyString(value.match_id)) return null;
+  if (expectedMatchId !== undefined && value.match_id !== expectedMatchId) {
+    return null;
+  }
+  const highlights = value.highlights;
+  if (
+    !isNonEmptyString(value.id) ||
+    !isNonEmptyString(value.cycle_id) ||
+    !isPositiveInt(value.cycle_number) ||
+    !isNonEmptyString(value.innings_id) ||
+    !isPositiveInt(value.innings_number) ||
+    !Array.isArray(highlights) ||
+    highlights.length === 0 ||
+    !highlights.every(isNonEmptyString) ||
+    !isProvider(value.provider) ||
+    !isNullableString(value.model) ||
+    typeof value.is_fallback !== "boolean" ||
+    !isTimestamp(value.created_at)
+  ) {
+    return null;
+  }
+  return {
+    type: "innings_summary",
+    id: value.id,
+    match_id: value.match_id,
+    cycle_id: value.cycle_id,
+    cycle_number: value.cycle_number,
+    innings_id: value.innings_id,
+    innings_number: value.innings_number,
+    highlights: [...highlights],
+    provider: value.provider,
+    model: value.model,
+    is_fallback: value.is_fallback,
+    created_at: value.created_at,
+  };
+}
+
 /**
  * Parse and validate one live WebSocket frame. Malformed, unknown or
  * cross-match payloads return null so the caller can ignore them safely.
@@ -262,6 +362,12 @@ export function parseMatchRealtimeEvent(
   if (type === "chat") return parseChatEvent(decoded, expectedMatchId);
   if (type === "leaderboard") {
     return parseLeaderboardEvent(decoded, expectedMatchId);
+  }
+  if (type === "commentary") {
+    return parseCommentaryEvent(decoded, expectedMatchId);
+  }
+  if (type === "innings_summary") {
+    return parseInningsSummaryEvent(decoded, expectedMatchId);
   }
   if (isLifecycleType(type)) {
     return parseLifecycleEvent(decoded, expectedMatchId);

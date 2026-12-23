@@ -282,7 +282,7 @@ class OutboxEvent(Base):
         CheckConstraint(
             "event_type IN ('match_started', 'cycle_started', 'cycle_completed', "
             "'innings_started', 'innings_completed', 'ball', 'chat', "
-            "'leaderboard')",
+            "'leaderboard', 'commentary', 'innings_summary')",
             name="event_type_valid",
         ),
         Index("ix_outbox_events_match_seq", "match_id", "seq"),

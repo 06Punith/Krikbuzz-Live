@@ -1,8 +1,11 @@
 import { useEffect } from "react";
 import { Link, useParams } from "react-router-dom";
 
+import { AskMatchPanel } from "../components/matches/AskMatchPanel";
 import { BallByBallFeed } from "../components/matches/BallByBallFeed";
 import { ChatPanel } from "../components/matches/ChatPanel";
+import { CommentaryFeed } from "../components/matches/CommentaryFeed";
+import { InningsSummaryPanel } from "../components/matches/InningsSummaryPanel";
 import { LeaderboardPanel } from "../components/matches/LeaderboardPanel";
 import { LiveConnectionIndicator } from "../components/matches/LiveConnectionIndicator";
 import { LiveScoreboard } from "../components/matches/LiveScoreboard";
@@ -16,6 +19,7 @@ import {
   BallIcon,
   BroadcastIcon,
   ShieldIcon,
+  SparkIcon,
 } from "../components/ui/icons";
 import { useLiveMatch } from "../hooks/useLiveMatch";
 import { useMatchEngagement } from "../hooks/useMatchEngagement";
@@ -63,6 +67,9 @@ export function MatchCentrePage() {
     leaderboardQuery,
     refreshLeaderboard,
     chat,
+    commentary,
+    summaries,
+    askMatch,
     liveHandlers,
   } = engagement;
   const live = useLiveMatch(matchId, {
@@ -70,6 +77,8 @@ export function MatchCentrePage() {
     onLeaderboardEvent: liveHandlers.onLeaderboardEvent,
     onLiveBall: liveHandlers.onLiveBall,
     onLifecycleEvent: liveHandlers.onLifecycleEvent,
+    onCommentary: liveHandlers.onCommentary,
+    onInningsSummary: liveHandlers.onInningsSummary,
   });
   const { onRealtimeLive } = liveHandlers;
   useEffect(() => {
@@ -178,6 +187,19 @@ export function MatchCentrePage() {
               />
             </div>
 
+            <div className="grid gap-5 xl:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] xl:items-start">
+              <CommentaryFeed
+                items={commentary.items}
+                loading={commentary.loading}
+                error={commentary.error}
+                onRetry={commentary.retry}
+              />
+              <AskMatchPanel
+                isAuthenticated={Boolean(token)}
+                onAsk={askMatch}
+              />
+            </div>
+
             <div className="grid gap-5 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,0.7fr)] lg:items-start">
               <div className="space-y-5">
                 <BallByBallFeed
@@ -203,6 +225,13 @@ export function MatchCentrePage() {
                 <RecentDeliveries
                   deliveries={live.deliveries}
                   innings={live.innings}
+                />
+
+                <InningsSummaryPanel
+                  items={summaries.items}
+                  loading={summaries.loading}
+                  error={summaries.error}
+                  onRetry={summaries.retry}
                 />
 
                 <Card className="p-5">
@@ -238,6 +267,14 @@ export function MatchCentrePage() {
                         {live.detail.is_simulated
                           ? "This demo match is simulated by the autonomous backend simulator. Every score shown is still produced by the real scoring engine and stored in PostgreSQL."
                           : "Every score shown is produced by the real scoring engine and stored in PostgreSQL."}
+                      </span>
+                    </li>
+                    <li className="flex gap-2.5">
+                      <SparkIcon className="mt-0.5 size-4 shrink-0 text-buzz-400" />
+                      <span>
+                        Commentary, innings summaries and Ask-the-Match answers
+                        are grounded in persisted match facts. Deterministic
+                        fallbacks are labelled and never presented as AI output.
                       </span>
                     </li>
                   </ul>

@@ -98,7 +98,8 @@ async def clean_state(migrated_database):
         await connection.execute(
             text(
                 "TRUNCATE TABLE users, outbox_events, chat_messages, "
-                "prediction_scores, predictions, balls, innings, players, "
+                "prediction_scores, predictions, ai_jobs, ai_commentary, "
+                "innings_summaries, balls, innings, players, "
                 "teams, match_cycles, matches RESTART IDENTITY CASCADE"
             )
         )

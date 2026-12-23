@@ -1,18 +1,22 @@
 # Krikbuzz Live — Architecture
 
-> Status: **Phases 0–4 complete** (Phase 5 and later await explicit developer
+> Status: **Phases 0–5 complete** (Phase 6 and later await explicit developer
 > approval). Accounts, cricket scoring engine, PostgreSQL model, read APIs,
 > autonomous `demo` simulator, transactional outbox publisher, Redis Pub/Sub
 > fan-out, `/ws` WebSocket feed, the React live match centre with replay-safe
 > reconnect/gap recovery, over predictions with exactly-once settlement, live
-> leaderboard, and persistent AI-moderated fan chat through the existing outbox
-> are implemented and verified. Sections marked _(planned)_ describe design for
-> later phases and are not claimed as built.
+> leaderboard, persistent AI-moderated fan chat, and grounded AI commentary,
+> Ask the Match and innings summaries through a durable `ai_jobs` queue and
+> dedicated `ai-worker` (with labelled deterministic fallbacks) are implemented
+> and verified. Sections marked _(planned)_ describe design for later phases
+> and are not claimed as built.
 > See `IMPLEMENTATION_STATUS.md` for evidence and phase gates,
 > [`docs/PHASE31_TEST_REPORT.md`](docs/PHASE31_TEST_REPORT.md) for measured
 > load/latency results,
 > [`docs/PHASE4_FINAL_VERIFICATION.md`](docs/PHASE4_FINAL_VERIFICATION.md) for
-> live Phase 4 verification and the missing-key limitation, and
+> live Phase 4 verification and the missing-key limitation,
+> [`docs/PHASE5_FINAL_VERIFICATION.md`](docs/PHASE5_FINAL_VERIFICATION.md) for
+> live Phase 5 verification and the missing-key limitation, and
 > [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md) for the implemented
 > schema.
 
@@ -85,9 +89,10 @@ Implemented today: REST API, auth, PostgreSQL cricket scoring model, autonomous
 simulator worker, transactional outbox publisher worker, Redis Pub/Sub
 per-match fan-out, `/ws` WebSocket hub (PostgreSQL ball replay + live events),
 over predictions + leaderboard + moderated persistent chat (synchronous Gemini
-moderation on `POST /chat`), React SPA and Nginx edge. The dedicated AI worker
-and grounded AI commentary/Ask-the-Match/summaries endpoints are Phase 5
-targets; their boxes remain on the target diagram.
+moderation on `POST /chat`), grounded AI commentary/innings summaries through
+the durable `ai_jobs` queue and dedicated `ai-worker` plus Ask-the-Match
+(controlled retrieval + validation), React SPA and Nginx edge. Service Worker /
+PWA and Web Push boxes remain Phase 6 targets on the diagram.
 
 ### Request/data paths
 
@@ -111,43 +116,53 @@ targets; their boxes remain on the target diagram.
 - **Reconnect path (implemented):** `/ws` subscribe + confirm → buffer live
   events → replay persisted ball outbox payloads with `seq > since` → drain
   buffer skipping `seq <= lastSeq` → live. Client de-duplicates by `seq` too.
-  Non-ball live events (lifecycle, `chat`, `leaderboard`) are forwarded live
-  and are not replayed by `seq`; clients resync chat history and leaderboard/
-  prediction state over REST.
-- **AI path (planned, Phase 5):** persisted job → separate worker → provider call
-  with retries → persisted result → realtime event. Failures produce deterministic
-  factual fallbacks explicitly marked as such. (Phase 4 chat moderation is
-  intentionally synchronous and fail-closed, unlike the Phase 5 async commentary
-  queue.)
+  Non-ball live events (lifecycle, `chat`, `leaderboard`, `commentary`,
+  `innings_summary`) are forwarded live and are not replayed by `seq`; clients
+  resync chat/commentary/summary history and leaderboard/prediction state over
+  REST.
+- **AI path (implemented, Phase 5):** ball/innings write inserts a durable
+  `ai_jobs` row in the same transaction → separate `ai-worker` claims it with a
+  renewable lease → explicit controlled SQL builds plain facts from persisted
+  rows → provider call outside any transaction (with validation) → fenced
+  persistence of the result + outbox event → existing outbox publisher/Redis/
+  `/ws` live frame. Missing key/provider/invalid-output failures settle as
+  deterministic factual fallbacks explicitly marked `provider="fallback"` and
+  `is_fallback=true`. (Phase 4 chat moderation is intentionally synchronous and
+  fail-closed, unlike the Phase 5 async commentary queue.) Ask-the-Match uses
+  explicit retrieval + validation in the request path after releasing the read
+  transaction and enforcing a fail-closed per-user Redis limiter; it never
+  exposes SQL/tools to the model.
 
 ## 3. Repository layout
 
 ```
 backend/
   app/
-    api/routes/       HTTP endpoints (health, auth, matches, admin, engagement)
+    api/routes/       HTTP endpoints (health, auth, matches, admin, engagement, ai)
     core/             config, security, rate limiting, logging
     db/               engine/session, Redis client
-    models/           SQLAlchemy models: user, match, scoring, engagement
-    schemas/          Pydantic v2 request/response contracts (incl. engagement)
+    models/           SQLAlchemy models: user, match, scoring, engagement, ai
+    schemas/          Pydantic v2 request/response contracts (incl. engagement, AI)
     services/         auth, cricket_engine, scoring_service, match_queries,
-                      prediction_service, leaderboard_service, chat_service
+                      prediction_service, leaderboard_service, chat_service,
+                      ai_grounding, ai_service
     simulator/        demo data, outcome generator, leader lease, runner
-    workers/          simulator_worker and outbox_worker entrypoints
+    workers/          simulator_worker, outbox_worker and ai_worker entrypoints
     realtime/         channels, outbox_publisher, Redis hub, /ws handler
-    ai/               moderation provider (Gemini) implemented Phase 4;
-                      prompts/guards for grounded AI planned Phase 5
+    ai/               moderation provider, shared Gemini JSON client, grounded
+                      provider interface (Gemini) + deterministic test provider
     middleware/       request id, security headers
     utils/
-  migrations/         Alembic revisions (0001_users, 0002_cricket, 0003_predictions_chat)
+  migrations/         Alembic revisions (0001_users, 0002_cricket,
+                      0003_predictions_chat, 0004_grounded_ai)
   tests/              integration-first Pytest suite + independent reference replay
 frontend/
   src/{app,components,pages,layouts,hooks,services,store,types,utils,styles}
 scripts/              seed_admin.py, websocket_load_test.py, moderation_smoke.py
-docs/                 DATABASE_SCHEMA.md and later protocol/report notes
+docs/                 DATABASE_SCHEMA.md, phase reports and protocol notes
 ```
 
-## 4. Current implementation (through Phase 4)
+## 4. Current implementation (through Phase 5)
 
 ### Phase 1 — foundation and accounts
 
@@ -239,7 +254,7 @@ docs/                 DATABASE_SCHEMA.md and later protocol/report notes
 - **Compose:** `simulator` is active by default (not under a profile), depends
   on healthy db/redis/backend, and has a heartbeat health check. `backend` and
   `simulator` share `x-backend-env` including `SIMULATOR_*` settings.
-  `ai-worker` remains a profiled placeholder for Phase 5.
+  (`ai-worker` was a profiled placeholder at this stage; Phase 5 activates it.)
 
 ### Phase 3 — transactional outbox, Redis fan-out and WebSocket live feed
 
@@ -432,15 +447,112 @@ docs/                 DATABASE_SCHEMA.md and later protocol/report notes
   six containers healthy with migration `0003_predictions_chat` applied. Real
   Gemini smoke remains unrun without a key.
 
+### Phase 5 — grounded AI commentary, Ask the Match, innings summaries and AI worker
+
+- **Schema migration `0004_grounded_ai`** (down `0003_predictions_chat`):
+  creates `ai_jobs`, `ai_commentary`, `innings_summaries`; extends the
+  `outbox_events.event_type` CHECK to 10 types (`commentary`,
+  `innings_summary` added). Backfills pending `commentary` jobs for pre-existing
+  balls and `innings_summary` jobs for completed innings with
+  `ON CONFLICT DO NOTHING` (safe with unique partial indexes). Models in
+  `app/models/ai.py`, contracts in `app/schemas/ai.py`, routes in
+  `app/api/routes/ai.py`.
+- **Grounded facts and validation** (`app/services/ai_grounding.py`,
+  `app/services/ai_service.py`):
+  - explicit controlled SQL loads persisted ball/innings/replayed-scorecard
+    facts only; no database handle, SQL or tools are ever exposed to the model;
+  - pure validators require provider text to stay grounded in the supplied
+    facts (numbers/names/URLs/markup/SQL-like content checked), commentary ≤ 700
+    chars, summaries exactly three distinct grounded highlights ≤ 240 chars;
+  - deterministic fallback builders cover commentary for every delivery type,
+    three-highlight summaries for both innings, and Ask answers for every
+    supported intent; fallbacks always carry `provider="fallback"`,
+    `is_fallback=true`, `model=null`;
+  - Ask intent detection maps supported questions to `score`, `target`,
+    `wickets`, `boundaries`, `top_scorer`, `player`, `bowling`, `last_over`,
+    `result`; unsupported questions return the fixed `ASK_REFUSAL` with
+    `refused=true`.
+- **Provider integration** (`app/ai/gemini_client.py`, `app/ai/grounded.py`,
+  `app/ai/moderation.py`):
+  - shared `GeminiJsonClient` transport handles `models/{model}:generateContent`,
+    `x-goog-api-key` header auth, configurable base URL/model/timeout/retries,
+    strict JSON parsing and transient retry policy; moderation was refactored
+    onto it without changing its Phase 4 fail-closed contract;
+  - `GroundedProvider` protocol with production `GeminiGroundedProvider` for
+    commentary, summaries and Ask; prompts frame facts as controlled data,
+    forbid SQL/tool use, validate structured output against facts and map
+    safety blocks/malformed/invalid output to `GroundedProviderError`;
+  - production dependency always constructs the real Gemini provider; a
+    `ScriptedGroundedProvider` exists only in tests. Missing key/provider error/
+    invalid output settles immediately as labelled deterministic fallback.
+- **Durable queue and worker** (`app/workers/ai_worker.py`, `scoring_service.py`):
+  - ball persistence inserts one `commentary` job in the same transaction;
+    innings completion inserts one `innings_summary` job (first and second
+    innings); scoring/outbox/WebSocket never wait for AI;
+  - `ai-worker` polls due jobs, claims with `FOR UPDATE SKIP LOCKED`, sets
+    `locked_at` as a renewable lease token, renews while the provider call runs
+    outside any transaction, and persists result + live outbox event in one
+    fenced transaction requiring `status='processing'` and the same lease token;
+  - provider/missing-key/invalid-output failures settle as fallback without
+    retries; unexpected job errors record `last_error`, retry with exponential
+    backoff (`AI_WORKER_RETRY_SECONDS` base) up to `AI_WORKER_MAX_ATTEMPTS` then
+    mark `failed`; expired processing jobs are reclaimed or failed at max
+    attempts;
+  - idempotent via unique `ball_id`/`innings_id` constraints, unique partial job
+    indexes and `ON CONFLICT DO NOTHING`; duplicate job processing cannot create
+    duplicate result rows or outbox events; heartbeat `krikbuzz:ai:heartbeat`.
+- **APIs:**
+  - public `GET /api/matches/:id/commentary` (ascending `seq`, `limit` 1..200
+    default 100, optional `after_seq`) and `GET /api/matches/:id/summaries`
+    (newest first, `limit` 1..50 default 20) serve persisted labelled rows;
+    unknown match `404`;
+  - authenticated `POST /api/matches/:id/ask` (`{question}`, sanitized 1..500
+    chars; auth before validation; unknown match `404`): prepares controlled
+    facts in a read pass, releases the DB transaction, enforces the per-user
+    Redis Lua limiter `rl:ask:<user_id>` (default 10/60s, fail closed `503`;
+    `429` + numeric `Retry-After` and `X-RateLimit-*`), then calls the provider
+    over retrieved facts and validates output. Answers are not persisted and
+    there is no conversation memory.
+- **Realtime:** AI results write flattened outbox payloads
+  `{"type":"commentary"|"innings_summary", ...item fields}` with `ball_id=NULL`
+  and `seq=NULL`; the existing outbox publisher/Redis hub/`/ws` delivers them
+  live only. Ball replay remains balls-only; clients recover commentary and
+  summaries via REST after reconnect.
+- **Frontend:** `CommentaryFeed` (history + live WS rows de-duplicated by id and
+  `seq`, newest first, loading/error/retry/empty, honest provider/fallback
+  labels), `AskMatchPanel` (unauthenticated prompt, inline validation,
+  `data-state` loading/error/refused/fallback/answered, 401/429/503 messages,
+  `data-testid="ask-response"` labels, no API call for empty input) and
+  `InningsSummaryPanel` (three highlights per completed innings, honest labels)
+  wired into `MatchCentrePage`. `useMatchEngagement` resyncs commentary
+  (`limit=200`) and summaries (`limit=20`) on live/reconnect alongside chat/
+  leaderboard; the live parser/replay dispatches AI events without touching
+  ball `seq`.
+- **Measured verification (2026-12-23):** backend **277 passed** (74 new
+  collected Phase 5 tests across grounding, provider mocked-HTTP tests, API/
+  worker and WS), Ruff check/format clean (95 files), mypy clean (66 files);
+  frontend typecheck/lint clean, **71 passed** in 11 files, production build
+  succeeds (146 modules); all seven Docker containers healthy with migration
+  `0004_grounded_ai` applied; live HTTP/WS checks reported ALL PASS, including
+  live `commentary` and `innings_summary` frames with balls-only handshake
+  replay; fresh 50-client probe through Nginx: 50/50 ready, 25 deliveries,
+  1,300 ball frames, 0 missing/duplicates/out-of-order/gaps/disconnects, p50
+  0.116 s / p95 0.164 s / max 0.206 s; live browser verified fallback/refusal/
+  validation Ask states and 100→239 commentary / 20 summary fallback rows. Real
+  Gemini calls remain unverified without a key; see
+  `docs/PHASE5_FINAL_VERIFICATION.md`.
+
 ### Not yet implemented
 
-Grounded AI commentary / Ask-the-Match / innings summaries and the dedicated AI
-worker (Phase 5), PWA/service worker/Web Push/voice (Phase 6). See
+PWA/service worker/Web Push/voice (Phase 6), verification hardening and load/
+security/accessibility review (Phase 7), production deployment independent of
+the developer's machine (Phase 8). Real-key Gemini operational verification for
+moderation and grounded AI also remains pending a key. See
 `IMPLEMENTATION_STATUS.md`.
 
 ## 5. Data model
 
-### Implemented (Phases 2 and 4)
+### Implemented (Phases 2–5)
 
 | Table | Purpose |
 |---|---|
@@ -450,10 +562,13 @@ worker (Phase 5), PWA/service worker/Web Push/voice (Phase 6). See
 | `teams` / `players` | Two teams, 11 players each; batting and bowling orders; bowling option order. |
 | `innings` | Live score projection + current striker/non-striker/bowler state; one live innings per cycle via partial unique index. |
 | `balls` | Raw persisted deliveries; global identity `seq`; over/delivery positions and complete run/extra/wicket fields. |
-| `outbox_events` | Transactional outbox rows for match/cycle/innings lifecycle, each ball, accepted chat and leaderboard updates; uniquely tied to a ball via nullable unique `ball_id`; Phase 4 adds `chat`/`leaderboard` types and nullable `cycle_id`; the Phase 3 publisher publishes to Redis and sets `published_at` (at-least-once, per-match order). |
+| `outbox_events` | Transactional outbox rows for match/cycle/innings lifecycle, each ball, accepted chat, leaderboard updates, commentary and innings summaries; uniquely tied to a ball via nullable unique `ball_id`; 10 event types; nullable `cycle_id`; the Phase 3 publisher publishes to Redis and sets `published_at` (at-least-once, per-match order). |
 | `predictions` | One locked bucket prediction per fan/match/cycle/innings/over (unique constraint); `settled_at` marks settlement. |
 | `prediction_scores` | Immutable settlement rows; unique `prediction_id` and unique fan/over, points 0/3/10 with consistency checks; exactly-once over settlement. |
 | `chat_messages` | Accepted-only persisted chat with display-name snapshot, sanitized text length 1..280, moderation category/reason and creation timestamp. |
+| `ai_jobs` | Durable Phase 5 AI queue (`commentary`/`innings_summary`), status/attempts/lease (`locked_at`), unique partial target indexes; written in the scoring transaction and drained by `ai-worker`. |
+| `ai_commentary` | Persisted grounded commentary, one row per ball (`ball_id` unique), text 1..700 chars, provider/fallback/model labels and `seq` index. |
+| `innings_summaries` | Persisted grounded innings summary, one row per innings (`innings_id` unique), JSONB `highlights` constrained to exactly three entries, provider/fallback/model labels. |
 
 Key implemented constraints (full list in
 [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md)):
@@ -475,17 +590,22 @@ Key implemented constraints (full list in
   exact/points and `is_correct = (points > 0)` consistency.
 - Chat: CHECK `moderation_status = 'accepted'` and `char_length(text) BETWEEN
   1 AND 280`.
+- AI: `ai_jobs` CHECK kind/status/target consistency and attempts >= 0;
+  unique partial indexes on commentary `ball_id` and summary `innings_id`;
+  `ai_commentary` unique `ball_id`, CHECK text 1..700 and provider labels;
+  `innings_summaries` unique `innings_id`, CHECK three highlights and provider
+  labels.
 - Score projections on `innings` exist for cheap reads but `/scorecard` and
   `/stats` replay raw balls; integration tests independently recompute every
   displayed figure and assert exact agreement.
 
 ### Planned tables (later phases)
 
-`ai_jobs`, `ai_commentary`, `innings_summaries`, `push_subscriptions`.
+`push_subscriptions` (Phase 6 Web Push).
 
 Key constraints planned:
 
-- One commentary row per ball (`ball_id` unique); one innings summary per innings.
+- Web Push subscriptions and delivery state in PostgreSQL.
 - All timestamps `timestamptz` in UTC.
 
 ## 6. Sequence strategy
@@ -512,7 +632,7 @@ Key constraints planned:
   does the same for buffered live events); a detected gap triggers REST replay,
   because WebSocket is not trusted to be complete.
 
-## 7. Transactional outbox and realtime delivery (implemented, Phases 3–4)
+## 7. Transactional outbox and realtime delivery (implemented, Phases 3–5)
 
 ```mermaid
 sequenceDiagram
@@ -535,10 +655,12 @@ sequenceDiagram
 
 - **Writing:** every write stores its outbox rows atomically with the state
   change (`match_started`, `cycle_started`, `innings_started`, `ball`,
-  `innings_completed`, `cycle_completed`, plus Phase 4 `chat` alongside each
-  accepted chat message and `leaderboard` alongside over settlement). A failure
-  while writing cannot leave partial state because all rows share the
-  transaction. There is no second Pub/Sub mechanism or process-local bypass.
+  `innings_completed`, `cycle_completed`, Phase 4 `chat` alongside each
+  accepted chat message and `leaderboard` alongside over settlement, Phase 5
+  `commentary`/`innings_summary` alongside each persisted AI result; AI outbox
+  rows have `ball_id=NULL` and `seq=NULL`). A failure while writing cannot leave
+  partial state because all rows share the transaction. There is no second
+  Pub/Sub mechanism or process-local bypass.
 - **Publishing:** `OutboxPublisher` drains unpublished rows per match under a
   transaction-scoped advisory lock, selects up to `OUTBOX_BATCH_SIZE` rows
   `ORDER BY id FOR UPDATE`, publishes them sequentially to Redis Pub/Sub, marks
@@ -583,12 +705,18 @@ sequenceDiagram
   text,created_at}}` and `{"type":"leaderboard","match_id":"demo"}` are
   forwarded live only (never part of `seq` replay); reconnect recovery uses
   REST chat history and leaderboard/prediction GETs.
+- Phase 5 live frames: `commentary` and `innings_summary` payloads are flattened
+  persisted item fields with `type` and no ball `seq`; they are forwarded live
+  only (ball replay remains `event_type = 'ball' AND seq > since`). Reconnect
+  recovery uses public `GET /commentary` and `GET /summaries` history; clients
+  de-duplicate commentary by id/`seq` and summaries by id/`innings_id`.
 - Verified with a real Uvicorn server and `websockets` client: replay order,
   live delivery through Nginx, replay/live race with 80 historical + 20
   concurrent deliveries (contiguous 1..100), duplicate/malformed suppression,
-  overflow close, shared multi-client subscription, two-hub fan-out, and
+  overflow close, shared multi-client subscription, two-hub fan-out,
   outbox-published chat/leaderboard frames delivered live while ball replay
-  remains balls-only.
+  remains balls-only, and Phase 5 commentary/innings_summary frames delivered
+  live while handshake replay remains balls-only.
 
 ## 8. Simulator (implemented, Phase 2)
 
@@ -737,23 +865,62 @@ simulation are separate modules.
   the frontend de-duplicates chat by message id and resyncs history on
   reconnect. A deterministic moderation provider is used only in tests.
 
-## 12. AI design _(planned, Phase 5)_
+## 12. Grounded AI (implemented, Phase 5)
 
-Provider interface with a Gemini adapter and deterministic test provider. All calls
-are asynchronous via a persistent `ai_jobs` queue.
+All async commentary/summary work goes through a persistent PostgreSQL
+`ai_jobs` queue and dedicated `ai-worker`; Ask-the-Match is synchronous but uses
+the same controlled retrieval, validation and fallback primitives. The model
+never receives SQL, a database handle or tools — only plain facts retrieved by
+explicit application queries.
 
-- **Commentary:** one job per ball, built only from the persisted delivery and
-  scorecard facts. Idempotent by ball id. Retries with backoff. On failure, store a
-  deterministic factual sentence with `is_fallback=true` and `provider=fallback`.
-- **Ask the Match:** intent detection + controlled retrieval functions (top scorer,
-  player score, wickets, current score, overs, run rate, last over, boundaries,
-  batting/bowling figures). The LLM receives only retrieved facts and may not emit
-  numbers/names that fail validation against them. Unsupported questions return the
-  fixed refusal string. Provider failure uses deterministic templated answers.
-- **Innings summary:** exactly three grounded highlights, persisted, retried, and
-  broadcast at innings end.
-- **Prompt injection:** user chat/question text is delimited and treated as data;
-  system prompts forbid tool/SQL use; outputs are validated. No LLM-generated SQL.
+- **Provider interface:** `GroundedProvider` protocol with production
+  `GeminiGroundedProvider` (shared `GeminiJsonClient` transport: `x-goog-api-key`
+  header, configurable base URL/model/timeout/retries, JSON MIME structured
+  output, strict parsing/validation, transient retries, safety blocks mapped to
+  provider errors). A scripted provider is used only in tests. Missing key,
+  provider errors, malformed/invalid output all fail into deterministic factual
+  fallbacks explicitly labelled `provider="fallback"`, `is_fallback=true`,
+  `model=null`; fallback text is never presented as AI-generated.
+- **Commentary:** every persisted ball inserts one `commentary` job in the
+  scoring transaction. Facts come from the persisted delivery plus the post-ball
+  innings score aggregate. The worker validates output against those facts and
+  persists at most one `ai_commentary` row per ball (`ball_id` unique) plus a
+  live `commentary` outbox event in a fenced transaction. Provider/missing-key/
+  invalid-output failures settle immediately as deterministic fallback without
+  retries; unexpected job errors retry with exponential backoff up to
+  `AI_WORKER_MAX_ATTEMPTS` then fail.
+- **Innings summary:** completing either innings inserts one unique
+  `innings_summary` job in the same transaction. Facts are replayed from
+  persisted balls (`replay_innings`): totals, extras, top scorer, best bowler
+  and (second innings only) result summary. Output must be exactly three
+  distinct grounded highlights; persisted once per innings with a live
+  `innings_summary` outbox event; same fallback/retry rules.
+- **Ask the Match:** authenticated `POST /api/matches/:id/ask` (auth before
+  validation; sanitized 1..500 chars; unknown match `404`) detects one of nine
+  supported intents (`score`, `target`, `wickets`, `boundaries`, `top_scorer`,
+  `player`, `bowling`, `last_over`, `result`), builds only retrieved facts in a
+  read pass, releases the DB transaction, enforces the per-user fail-closed
+  Redis Lua limiter (`rl:ask:<user_id>`, default 10 requests / 60 s; `429` with
+  numeric `Retry-After` and `X-RateLimit-*`; `503` if Redis unavailable), then
+  asks the provider and validates its output against facts. Unsupported
+  questions return the fixed refusal string with `refused=true`; answers are
+  not persisted and there is no conversation memory.
+- **Prompt injection / safety:** question and fact payloads are delimited as
+  untrusted/controlled data; prompts forbid SQL/tool use; validators reject
+  invented numbers, names, URLs, markup and SQL-like content not present in the
+  facts. Logs record safe status/error classes only, never API keys.
+- **Realtime/recovery:** `commentary`/`innings_summary` outbox events are
+  live-only (ball replay stays balls-only). Public history endpoints
+  `GET /api/matches/:id/commentary` (ascending `seq`, `limit` 1..200, optional
+  `after_seq`, `has_more`) and `GET /api/matches/:id/summaries` (newest first,
+  `limit` 1..50) recover missed frames after reconnect; the frontend merges and
+  de-duplicates live rows with REST history.
+- **Worker lease/fencing:** jobs are claimed with `FOR UPDATE SKIP LOCKED` and a
+  renewable lease token stored in `locked_at`; result persistence requires
+  `status='processing'` and the same token, preventing a stale worker from
+  overwriting a reclaimed job. `ai-worker` heartbeats
+  `krikbuzz:ai:heartbeat`. Migration `0004_grounded_ai` backfills pending jobs
+  for pre-existing balls/completed innings with `ON CONFLICT DO NOTHING`.
 
 ## 13. Security model
 
@@ -787,9 +954,22 @@ are asynchronous via a persistent `ai_jobs` queue.
 - Prediction locks, next-over authority, scoring and leaderboard are enforced
   from persisted PostgreSQL rows under row locks and unique constraints; the
   frontend only renders server-derived state.
-- Chat messages and leaderboard/prediction endpoints expose only public fields
-  (display-name snapshot, text, timestamps; no emails or user roles). React
-  escapes all chat text; no raw HTML is rendered.
+- Chat messages and leaderboard/prediction/AI endpoints expose only public
+  fields (display-name snapshot, text, timestamps; provider/fallback labels;
+  no emails or user roles). React escapes all chat/AI/question text; no raw
+  HTML is rendered.
+- Phase 5 grounded AI: provider receives only server-retrieved facts, never DB
+  credentials/SQL/tools; outputs are validated against facts before persistence
+  or return; invalid output becomes deterministic fallback labelled
+  `is_fallback=true`. Ask requires auth, sanitizes input, validates length,
+  enforces a per-user Redis limiter fail-closed (`503` on Redis failure, `429`
+  with numeric `Retry-After` when limited), releases the DB transaction before
+  the external provider call and does not persist answers. Gemini key is sent
+  only in `x-goog-api-key`; logs omit keys and untrusted prompt text. `ai-worker`
+  claims jobs with leases and fences result writes so concurrent/stale workers
+  cannot corrupt results; outbox events are written in the same transaction as
+  results. No real-key Gemini verification was possible here (see Phase 5
+  report).
 - WebSocket `/ws`: `matchId` restricted to a safe alphabet because it is part of
   the Redis channel; `since` bounded to bigint; optional tokens are validated
   with the same JWT/revocation/DB-active-user checks as REST (fail closed `1011`
@@ -803,16 +983,18 @@ token-in-JSON API contract. This is XSS-exposed; mitigations are a strict CSP,
 React escaping, short token lifetime, and logout revocation. A production hardening
 step would use an HttpOnly cookie/BFF while keeping the contract response.
 
-## 14. Deployment _(local stack through Phase 4; production is Phase 8)_
+## 14. Deployment _(local stack through Phase 5; production is Phase 8)_
 
 - Docker Compose project `krikbuzz-live`: PostgreSQL 16, Redis 7, backend
   (`Dockerfile.backend`, Alembic on start), frontend (Nginx multi-stage image),
-  `simulator` worker and `outbox` publisher worker. All six have health checks.
-- The `simulator` and `outbox` services use the backend image with worker
-  entrypoints (`python -m app.workers.simulator_worker`,
-  `python -m app.workers.outbox_worker`), depend on healthy db/redis/backend,
-  and are health-checked through their Redis heartbeat keys. Neither is gated
-  behind a profile. `ai-worker` remains a profiled placeholder for Phase 5.
+  `simulator` worker, `outbox` publisher worker and `ai-worker`. All seven have
+  health checks.
+- The `simulator`, `outbox` and `ai-worker` services use the backend image with
+  worker entrypoints (`python -m app.workers.simulator_worker`,
+  `python -m app.workers.outbox_worker`, `python -m app.workers.ai_worker`),
+  depend on healthy db/redis/backend, and are health-checked through their Redis
+  heartbeat keys (`krikbuzz:simulator:heartbeat`, `krikbuzz:outbox:heartbeat`,
+  `krikbuzz:ai:heartbeat`). None is gated behind a profile.
 - Nginx serves the SPA and proxies `/api` and `/ws` to the backend, giving
   same-origin requests; it adds CSP/security headers and SPA fallback, and exposes
   `/healthz` for the container health check. Its `/ws` proxy includes WebSocket
@@ -820,11 +1002,20 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
 - Local host ports are isolated (`55432` PostgreSQL, `56379` Redis, `8000` API,
   `5173` web) and configurable through `.env`, so the project does not collide
   with other local databases.
-- The local stack was rebuilt with the Phase 4 backend/simulator/outbox/frontend
-  images and verified end to end: all six containers healthy, migration
-  `0003_predictions_chat` applied on startup, `/api/matches/demo/leaderboard`
-  and `/api/matches/demo/chat` reachable through Nginx, predictions endpoint
-  returning `401` without auth, and the 50-client WebSocket probe passing.
+- The local stack was rebuilt with the Phase 5 backend/frontend/AI worker images
+  and verified end to end: all seven containers healthy, migration
+  `0004_grounded_ai` applied on startup, `/api/matches/demo/commentary` and
+  `/api/matches/demo/summaries` reachable through Nginx, Ask boundaries/rate
+  limiting and fallback/refusal paths verified live, live `commentary`/
+  `innings_summary` WS frames observed with balls-only handshake replay, and the
+  50-client WebSocket probe passing.
+- Grounded AI configuration lives in `x-backend-env` and `.env.example`
+  (`AI_WORKER_POLL_INTERVAL_SECONDS=0.25`, `AI_WORKER_LEASE_SECONDS=30`,
+  `AI_WORKER_RETRY_SECONDS=2`, `AI_WORKER_MAX_ATTEMPTS=3`,
+  `ASK_RATE_LIMIT_REQUESTS=10`, `ASK_RATE_LIMIT_WINDOW_SECONDS=60`,
+  `ASK_MAX_QUESTION_LENGTH=500`; with an empty `GEMINI_API_KEY` the worker and
+  Ask settle as labelled deterministic fallbacks). Real-key Gemini calls for
+  moderation, commentary, summaries and Ask were not executed on this machine.
 - Chat moderation configuration lives in `x-backend-env` and `.env.example`
   (`AI_PROVIDER=gemini`, `GEMINI_API_KEY`, `GEMINI_MODEL`,
   `GEMINI_API_BASE_URL`, `GEMINI_TIMEOUT_SECONDS`, `GEMINI_MAX_RETRIES`,
@@ -855,7 +1046,8 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
   becomes a bottleneck, partition by match or increase batch size/parallel
   worker count; `published_at` index candidate keeps polling cheap.
 - Rate limits and leases live in Redis; keys are namespaced and TTL-bound
-  (`rl:chat:<user_id>` for the per-user chat sliding window).
+  (`rl:chat:<user_id>` for the per-user chat sliding window, `rl:ask:<user_id>`
+  for Ask the Match). Ask fails closed when Redis is unavailable.
 - Predictions lock the match row per submission, so write throughput for a single
   match is serialized (acceptable for T20 cadence). Settlement batches all
   predictions for an over under the delivery transaction; leaderboard reads use
@@ -865,8 +1057,16 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
 - Chat moderation is a synchronous external call on the POST path only; the live
   ball feed and scoring never wait for it. Accepted chat adds one outbox row per
   message, sharing the existing per-match ordered outbox stream.
-- AI work is decoupled and rate-limited; commentary backlog must never affect ball
-  delivery. AI workers scale horizontally with idempotent jobs.
+- AI work is decoupled in durable PostgreSQL `ai_jobs` and rate-limited by
+  `ai-worker`; commentary backlog never affects ball delivery. Workers scale
+  horizontally with `FOR UPDATE SKIP LOCKED` claims, renewable leases, fenced
+  result writes and idempotent unique results/outbox rows. One AI outbox event
+  per ball plus one per completed innings joins the existing ordered per-match
+  outbox stream; if provider latency/quota becomes a bottleneck, scale workers
+  and tune poll/lease settings. Ask provider calls are synchronous per request
+  and bounded by timeout/retries with per-user Redis limiting; no answers are
+  stored. Commentary/summary history reads use `(match_id, seq)` and
+  `(match_id, created_at)` indexes and bounded limits.
 - Slow WebSocket clients are disconnected and recover via replay; per-connection
   queues are bounded.
 - Bottlenecks to watch: Redis Pub/Sub fan-out bandwidth, PostgreSQL write rate for
@@ -889,6 +1089,9 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
 | Settlement inside delivery transaction + unique score constraints | exactly-once points with atomic leaderboard outbox event; crash-safe reconcile | settlement work adds to the completing-ball transaction |
 | Synchronous fail-closed chat moderation | rejected/abusive messages never persisted or broadcast; no queue lag | chat POST latency bounded by provider timeout/retries; unavailability returns 503 |
 | AI async queue | live feed never blocks | commentary can lag; fallback text required |
+| Durable `ai_jobs` queue + fenced AI worker | LLM work survives restarts, never blocks scoring, retries/fallbacks are auditable | commentary/summaries can lag; exhausted unexpected failures mark jobs `failed` without a result |
+| Deterministic fallbacks labelled `provider="fallback"` | app stays useful and truthful without a key or on provider failure | output is templated, not generative; UI must clearly show the fallback label |
+| Ask synchronous with fail-closed Redis limit | grounded answer returned in-request; abuse bounded per user | latency bounded by provider timeout/retries; Redis outage returns `503`; no conversation memory |
 | Monorepo | shared docs/scripts, simple deploy | frontend/backend toolchains in one repo |
 
 ## 17. Local environment
@@ -903,13 +1106,15 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
   port), auto-started with the default stack; health is the Redis heartbeat.
 - Outbox container: `krikbuzz-live-outbox-1` (worker entrypoint, no host port),
   auto-started with the default stack; health is `krikbuzz:outbox:heartbeat`.
+- AI worker container: `krikbuzz-live-ai-worker-1` (worker entrypoint, no host
+  port), auto-started with the default stack; health is `krikbuzz:ai:heartbeat`.
 - Frontend container: `krikbuzz-live-frontend-1` on `http://localhost:5173`
   (Nginx serving the production SPA and proxying `/api` and `/ws`).
 - Local dev (outside app containers): Vite on `http://localhost:5173` proxies
   `/api` and `/ws` to `http://127.0.0.1:8000`; FastAPI/Uvicorn runs locally with
   `backend/.venv`; run workers locally with
-  `python -m app.workers.simulator_worker` and
-  `python -m app.workers.outbox_worker` after `alembic upgrade head` and against
+  `python -m app.workers.simulator_worker`, `python -m app.workers.outbox_worker`
+  and `python -m app.workers.ai_worker` after `alembic upgrade head` and against
   the host-mapped `DATABASE_URL` / `REDIS_URL`.
 - Simulator settings (`.env.example`): `SIMULATOR_INTERVAL_SECONDS=2.5`,
   `SIMULATOR_LEASE_TTL_SECONDS=10`, `SIMULATOR_RETRY_SECONDS=1`.
@@ -923,35 +1128,53 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
   `CHAT_RATE_LIMIT_WINDOW_SECONDS=10`, `AI_PROVIDER=gemini`, `GEMINI_API_KEY`
   (empty by default; chat POST fails closed `503` without it), `GEMINI_MODEL`,
   `GEMINI_API_BASE_URL`, `GEMINI_TIMEOUT_SECONDS=8`, `GEMINI_MAX_RETRIES=2`.
+- Grounded AI settings (`.env.example`, Phase 5):
+  `AI_WORKER_POLL_INTERVAL_SECONDS=0.25`, `AI_WORKER_LEASE_SECONDS=30`,
+  `AI_WORKER_RETRY_SECONDS=2`, `AI_WORKER_MAX_ATTEMPTS=3`,
+  `ASK_RATE_LIMIT_REQUESTS=10`, `ASK_RATE_LIMIT_WINDOW_SECONDS=60`,
+  `ASK_MAX_QUESTION_LENGTH=500`. With `GEMINI_API_KEY` empty, `ai-worker` and
+  Ask persist/return labelled deterministic fallbacks; a real key is required
+  for live Gemini output.
 - Tests use a separate PostgreSQL database (`krikbuzz_test` on port 55432) and
   Redis database 15; the test suite creates the database, runs Alembic migrations
-  and truncates/flushes state between tests. They never touch the `krikbuzz`
+  and truncates/flushes state between tests (including `ai_jobs`,
+  `ai_commentary` and `innings_summaries`). They never touch the `krikbuzz`
   development database data. WebSocket tests run a real Uvicorn server on an
   ephemeral localhost port with the `websockets` client.
 
-## 18. Verification summary (through Phase 4, measured 2026-12-22)
+## 18. Verification summary (through Phase 5, measured 2026-12-23)
 
-- Backend suite: **203 passed** against real PostgreSQL 16 and Redis 7 (153
-  existing through Phase 3.1 + 50 new Phase 4 tests covering predictions,
-  exactly-once settlement/reconcile, leaderboard ranking, chat sanitization,
-  moderation, rate limiting, concurrency and realtime chat/leaderboard
-  delivery); Ruff clean; mypy clean in **58 source files**.
-- Frontend: typecheck/lint clean; **58 passed** in **9 files**; production build
-  succeeds (142 modules).
+- Backend suite: **277 passed** against real PostgreSQL 16 and Redis 7 (203
+  existing through Phase 4 + **74 new collected Phase 5 tests** across grounding,
+  scripted-provider/API/worker and a live WebSocket commentary/summary test);
+  Ruff check clean, Ruff format clean for 95 files, mypy clean in **66 source
+  files**.
+- Frontend: typecheck/lint clean; **71 passed** in **11 files**; production build
+  succeeds (146 modules).
 - 50-client load probe against the rebuilt Docker stack through Nginx (60 s
-  window): 50/50 connected and ready, 25 persisted deliveries, 1,300 ball
-  frames; **0 missing, 0 duplicates, 0 out-of-order, 0 raw gaps, 0
-  disconnects**; live persistence-to-client latency p50 **0.113 s**, p95
-  **0.157 s**, max **0.168 s** (all ≤ 1 s) → **PASS**.
-- Docker stack: all six containers healthy; migration `0003_predictions_chat`
-  applied by backend entrypoint; live REST checks through Nginx returned `200`
-  for `/api/health`, leaderboard and chat history, and `401` for predictions
-  without auth.
-- Phase 3.1 retained evidence: 50-client 75 s probe 0 loss, two API instances
-  25/25 zero loss, Redis outage replay after reconnect, browser reconnect
-  `Reconnecting` → `Live` without gaps; see `docs/PHASE31_TEST_REPORT.md`.
-- Honest limitations: real-key Gemini smoke test was not executed on this
-  machine (no key available); chat POST fails closed `503` until
-  `GEMINI_API_KEY` is configured. Loopback load from one host, latency depends
-  on clock agreement, non-ball events (lifecycle/chat/leaderboard) remain
-  live-only, no WS rate limiting. See `IMPLEMENTATION_STATUS.md`.
+  window, 2026-12-23): 50/50 connected and ready, 25 persisted deliveries
+  (`seq 13741..13765`), 1,300 ball frames, 1,518 lifecycle/non-ball frames;
+  **0 missing, 0 duplicates, 0 out-of-order, 0 raw gaps, 0 malformed, 0
+  disconnects**; live persistence-to-client latency p50 **0.116 s**, p95
+  **0.164 s**, max **0.206 s** (all ≤ 1 s) → **PASS**.
+- Docker stack: all **seven** containers healthy; migration `0004_grounded_ai`
+  applied by backend entrypoint; live HTTP checks through Nginx reported ALL
+  PASS (history order/cursors/labels, Ask auth/validation/refusal/fallback/429);
+  live WebSocket checks reported ALL PASS (balls-only handshake replay, live
+  commentary frame, tail live-only, live innings summary observed); browser
+  verified fallback/refusal/validation Ask states and 100→239 commentary / 20
+  summary fallback rows with three grounded highlights per summary.
+- Phase 4 retained evidence: real-key Gemini moderation smoke was not executed;
+  chat POST fails closed `503` without a key. Phase 3.1 retained evidence:
+  50-client 75 s probe 0 loss, two API instances 25/25 zero loss, Redis outage
+  replay after reconnect, browser reconnect `Reconnecting` → `Live` without
+  gaps; see `docs/PHASE31_TEST_REPORT.md` and
+  `docs/PHASE4_FINAL_VERIFICATION.md`.
+- Honest limitations: real-key Gemini calls for grounded commentary, summaries
+  and Ask (and moderation smoke) were not executed on this machine (no key
+  available); live AI output was labelled deterministic fallback only, and
+  provider error/validation paths are covered by mocked-transport tests. AI
+  outbox frames are live-only and recovered via REST; worker/provider latency
+  under a real key is not benchmarked; Ask is stateless and limited to fixed
+  grounded intents. See `IMPLEMENTATION_STATUS.md` and
+  `docs/PHASE5_FINAL_VERIFICATION.md`.
