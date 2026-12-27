@@ -113,7 +113,7 @@ async def test_request_framing_schemas_and_header_auth() -> None:
         )
         assert compact_facts in user_text
         config = body["generationConfig"]
-        assert config["temperature"] == 0.2
+        assert "temperature" not in config
         assert config["responseMimeType"] == "application/json"
         assert config["responseSchema"]["type"] == "OBJECT"
 
@@ -312,6 +312,55 @@ async def test_transient_http_errors_retry_then_succeed(status_code: int) -> Non
     result = await _provider(handler, max_retries=1).commentary(FACTS)
     assert result == "Grounded text."
     assert len(calls) == 2
+
+
+async def test_daily_quota_429_is_not_retried_for_grounded_provider() -> None:
+    calls: list[int] = []
+    quota_payload = {
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "You exceeded your current quota.",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [
+                        {
+                            "quotaMetric": (
+                                "generativelanguage.googleapis.com/"
+                                "generate_content_free_tier_requests"
+                            ),
+                            "quotaId": (
+                                "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+                            ),
+                            "description": (
+                                "Generate content requests per day limit exceeded."
+                            ),
+                        }
+                    ],
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "600s",
+                },
+            ],
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(429, json=quota_payload)
+
+    with pytest.raises(GroundedProviderError) as excinfo:
+        await _provider(handler, max_retries=2).commentary(FACTS)
+    assert len(calls) == 1
+    assert "quota" in str(excinfo.value).lower()
+    assert "429" in str(excinfo.value)
+
+    # The fallback path sees the shared client error without extra Gemini calls.
+    with pytest.raises(GroundedProviderError):
+        await _provider(handler, max_retries=2).summary(FACTS)
+    assert len(calls) == 1
 
 
 async def test_retries_exhausted_and_client_errors_raise_without_leaks(

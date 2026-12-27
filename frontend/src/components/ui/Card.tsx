@@ -10,7 +10,7 @@ export function Card({
   return (
     <div
       className={cn(
-        "rounded-2xl border border-white/[0.08] bg-ink-850/80 shadow-[0_20px_60px_-30px_rgba(0,0,0,0.9)] backdrop-blur",
+        "rounded-xl border border-white/[0.07] bg-ink-850/90 shadow-[0_1px_0_0_rgba(255,255,255,0.03)_inset,0_18px_45px_-30px_rgba(0,0,0,0.85)]",
         className,
       )}
       {...props}
@@ -30,16 +30,16 @@ export function Badge({
   className?: string;
 }) {
   const tones: Record<string, string> = {
-    neutral: "border-white/10 bg-white/[0.05] text-slate-300",
-    lime: "border-buzz-400/30 bg-buzz-400/10 text-buzz-300",
-    live: "border-flare-500/40 bg-flare-500/10 text-flare-400",
-    gold: "border-gold-400/30 bg-gold-400/10 text-gold-400",
-    ice: "border-ice-400/30 bg-ice-400/10 text-ice-300",
+    neutral: "border-white/10 bg-white/[0.04] text-slate-300",
+    lime: "border-buzz-400/25 bg-buzz-400/[0.08] text-buzz-300",
+    live: "border-flare-500/35 bg-flare-500/[0.08] text-flare-400",
+    gold: "border-gold-400/30 bg-gold-400/[0.08] text-gold-400",
+    ice: "border-ice-400/25 bg-ice-400/[0.08] text-ice-300",
   };
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-bold uppercase tracking-[0.16em]",
+        "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.12em]",
         tones[tone],
         className,
       )}

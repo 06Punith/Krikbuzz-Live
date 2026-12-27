@@ -31,7 +31,7 @@ from app.db.base import Base
 
 AI_JOB_KINDS = ("commentary", "innings_summary")
 AI_JOB_STATUSES = ("pending", "processing", "completed", "failed")
-AI_PROVIDERS = ("gemini", "fallback")
+AI_PROVIDERS = ("gemini", "groq", "fallback")
 MAX_COMMENTARY_LENGTH = 700
 MAX_SUMMARY_HIGHLIGHT_LENGTH = 240
 SUMMARY_HIGHLIGHT_COUNT = 3
@@ -131,7 +131,7 @@ class AiCommentary(Base):
             name="text_length_valid",
         ),
         CheckConstraint(
-            "provider IN ('gemini', 'fallback')",
+            "provider IN ('gemini', 'groq', 'fallback')",
             name="provider_valid",
         ),
         Index("ix_ai_commentary_match_seq", "match_id", "seq"),
@@ -186,7 +186,7 @@ class InningsSummary(Base):
             name="highlights_three",
         ),
         CheckConstraint(
-            "provider IN ('gemini', 'fallback')",
+            "provider IN ('gemini', 'groq', 'fallback')",
             name="provider_valid",
         ),
         Index("ix_innings_summaries_match_created", "match_id", "created_at"),

@@ -52,8 +52,7 @@ export function BallByBallFeed({
             Delivery feed
           </h2>
           <p className="mt-2 text-xs text-slate-400">
-            Newest persisted delivery first. Each row comes from a stored ball row
-            or its replayed WebSocket event.
+            Every delivery in this innings, newest first.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -68,11 +67,11 @@ export function BallByBallFeed({
         <div className="mt-5 rounded-2xl border border-dashed border-white/10 bg-ink-950/40 px-4 py-8 text-center">
           <p className="text-sm font-medium text-slate-300">
             {innings === null
-              ? "Waiting for the authoritative scorecard…"
+              ? "Waiting for the scorecard…"
               : "No deliveries in this innings yet."}
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            New persisted deliveries will appear here as soon as they are applied.
+            New balls will appear here as soon as they are bowled.
           </p>
         </div>
       ) : (

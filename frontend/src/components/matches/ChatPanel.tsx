@@ -349,8 +349,7 @@ export function ChatPanel({
               Log in to join the fan chat
             </p>
             <p className="mt-1 text-xs leading-relaxed text-slate-400">
-              Messages are checked by AI moderation before they are stored and
-              broadcast.
+              Every message is moderated before it appears in the thread.
             </p>
             <div className="mt-3 flex flex-wrap gap-2">
               <Link
@@ -427,8 +426,8 @@ export function ChatPanel({
             )}
             <p className="flex items-start gap-1.5 text-[10px] leading-relaxed text-slate-500">
               <ShieldIcon className="mt-0.5 size-3.5 shrink-0 text-buzz-400/80" />
-              Every message is screened by real AI moderation before it is
-              persisted or broadcast. Up to 5 messages per 10 seconds.
+              Messages are moderated before posting. Up to 5 messages per 10
+              seconds.
             </p>
           </form>
         )}

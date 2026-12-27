@@ -9,7 +9,12 @@ from typing import Any
 import httpx
 import pytest
 
+from app.ai import gemini_client
 from app.ai import moderation as moderation_module
+from app.ai.gemini_client import (
+    parse_gemini_error_payload,
+    parse_gemini_retry_delay,
+)
 from app.ai.moderation import (
     GeminiModerationProvider,
     ModerationDecision,
@@ -68,6 +73,50 @@ def _provider(
     )
 
 
+def _quota_error_payload(
+    *,
+    quota_id: str = "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+    quota_metric: str = (
+        "generativelanguage.googleapis.com/generate_content_free_tier_requests"
+    ),
+    description: str = (
+        "Generate content requests per day limit exceeded on Free Tier."
+    ),
+    retry_delay: object = "5878.732763245s",
+    include_quota_failure: bool = True,
+    include_retry_info: bool = True,
+) -> dict[str, Any]:
+    details: list[dict[str, Any]] = []
+    if include_quota_failure:
+        details.append(
+            {
+                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                "violations": [
+                    {
+                        "quotaMetric": quota_metric,
+                        "quotaId": quota_id,
+                        "description": description,
+                    }
+                ],
+            }
+        )
+    if include_retry_info:
+        details.append(
+            {
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": retry_delay,
+            }
+        )
+    return {
+        "error": {
+            "code": 429,
+            "message": "You exceeded your current quota.",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": details,
+        }
+    }
+
+
 async def test_request_framing_schema_and_header_auth() -> None:
     captured: dict[str, Any] = {}
 
@@ -110,7 +159,7 @@ async def test_request_framing_schema_and_header_auth() -> None:
     assert json.dumps(message) in user_text
     assert "untrusted chat message" in user_text.lower()
     config = body["generationConfig"]
-    assert config["temperature"] == 0
+    assert "temperature" not in config
     assert config["responseMimeType"] == "application/json"
     assert config["responseSchema"]["required"] == [
         "allowed",
@@ -272,6 +321,340 @@ async def test_transient_http_errors_retry_then_succeed(status_code: int) -> Non
     decision = await _provider(handler, max_retries=1).moderate("hello")
     assert decision.allowed is True
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("quota_id", "description"),
+    [
+        (
+            "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+            "Generate content requests per minute limit exceeded on Free Tier.",
+        ),
+        (
+            "GenerateContentInputTokensPerMinutePerProjectPerModel-FreeTier",
+            "Generate content input tokens per minute limit exceeded on Free Tier.",
+        ),
+    ],
+)
+async def test_temporary_rpm_and_tpm_429_are_retried(
+    quota_id: str, description: str
+) -> None:
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(
+                429,
+                json=_quota_error_payload(
+                    quota_id=quota_id,
+                    description=description,
+                    retry_delay="30s",
+                ),
+            )
+        return httpx.Response(200, json=_candidate_text(_decision_json()))
+
+    decision = await _provider(handler, max_retries=1).moderate("hello")
+    assert decision.allowed is True
+    assert len(calls) == 2
+
+
+async def test_temporary_429_exhausts_retries_but_does_not_start_cooldown() -> None:
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            429,
+            json=_quota_error_payload(
+                quota_id="GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+                description="Generate content requests per minute limit exceeded.",
+            ),
+        )
+
+    provider = _provider(handler, max_retries=1)
+    with pytest.raises(ModerationProviderError) as excinfo:
+        await provider.moderate("hello")
+    assert "429" in str(excinfo.value)
+    assert len(calls) == 2
+
+    with pytest.raises(ModerationProviderError):
+        await provider.moderate("hello again")
+    assert len(calls) == 4
+
+
+async def test_daily_quota_429_is_not_retried_and_respects_retry_info(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = {"seconds": 1_000.0}
+    monkeypatch.setattr(gemini_client, "_monotonic", lambda: now["seconds"])
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(429, json=_quota_error_payload(retry_delay="120s"))
+
+    caplog.set_level(logging.DEBUG)
+    secret_text = "private fan message"
+    provider = _provider(handler, max_retries=2)
+    with pytest.raises(ModerationProviderError) as excinfo:
+        await provider.moderate(secret_text)
+    assert len(calls) == 1
+    assert "quota" in str(excinfo.value).lower()
+    assert "429" in str(excinfo.value)
+    assert API_KEY not in str(excinfo.value)
+    assert secret_text not in str(excinfo.value)
+    assert API_KEY not in caplog.text
+    assert secret_text not in caplog.text
+    assert "daily quota exhausted" in caplog.text.lower()
+
+    # Another provider instance with the same credential/model shares the
+    # process-local cooldown and does not call Gemini again.
+    with pytest.raises(ModerationProviderError):
+        await _provider(handler, max_retries=2).moderate(secret_text)
+    assert len(calls) == 1
+
+    now["seconds"] = 1_119.0
+    with pytest.raises(ModerationProviderError):
+        await provider.moderate(secret_text)
+    assert len(calls) == 1
+
+    now["seconds"] = 1_121.0
+    with pytest.raises(ModerationProviderError):
+        await provider.moderate(secret_text)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("include_retry_info", "retry_delay"),
+    [
+        (False, None),
+        (True, None),
+        (True, "not-a-duration"),
+        (True, -5),
+        (True, ""),
+    ],
+)
+async def test_daily_quota_without_usable_retry_info_uses_bounded_default(
+    monkeypatch: pytest.MonkeyPatch,
+    include_retry_info: bool,
+    retry_delay: object,
+) -> None:
+    now = {"seconds": 500.0}
+    monkeypatch.setattr(gemini_client, "_monotonic", lambda: now["seconds"])
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            429,
+            json=_quota_error_payload(
+                include_retry_info=include_retry_info,
+                retry_delay=retry_delay,
+            ),
+        )
+
+    provider = _provider(handler, max_retries=2)
+    with pytest.raises(ModerationProviderError):
+        await provider.moderate("hello")
+    assert len(calls) == 1
+
+    now["seconds"] = 559.0
+    with pytest.raises(ModerationProviderError):
+        await provider.moderate("hello")
+    assert len(calls) == 1
+
+    now["seconds"] = 561.0
+    with pytest.raises(ModerationProviderError):
+        await provider.moderate("hello")
+    assert len(calls) == 2
+
+
+async def test_daily_quota_retry_info_is_capped_at_one_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = {"seconds": 0.0}
+    monkeypatch.setattr(gemini_client, "_monotonic", lambda: now["seconds"])
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(429, json=_quota_error_payload(retry_delay="999999s"))
+
+    provider = _provider(handler, max_retries=2)
+    with pytest.raises(ModerationProviderError):
+        await provider.moderate("hello")
+    assert len(calls) == 1
+
+    now["seconds"] = 86_399.0
+    with pytest.raises(ModerationProviderError):
+        await provider.moderate("hello")
+    assert len(calls) == 1
+
+    now["seconds"] = 86_401.0
+    with pytest.raises(ModerationProviderError):
+        await provider.moderate("hello")
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "response_kwargs",
+    [
+        {"content": b"not-json"},
+        {"content": b""},
+        {"json": {}},
+        {"json": {"error": {}}},
+        {"json": {"error": "transient"}},
+        {"json": {"error": {"details": "not-a-list"}}},
+        {
+            "json": {
+                "error": {
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                            "violations": [{"quotaId": 5}, "not-an-object"],
+                        }
+                    ]
+                }
+            }
+        },
+    ],
+)
+async def test_malformed_or_missing_429_error_body_retries_as_transient(
+    response_kwargs: dict[str, Any],
+) -> None:
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(429, **response_kwargs)
+        return httpx.Response(200, json=_candidate_text(_decision_json()))
+
+    decision = await _provider(handler, max_retries=1).moderate("hello")
+    assert decision.allowed is True
+    assert len(calls) == 2
+
+
+def test_parse_gemini_error_payload_extracts_quota_and_retry_info() -> None:
+    daily = parse_gemini_error_payload(
+        _quota_error_payload(retry_delay="5878.732763245s")
+    )
+    assert daily.code == 429
+    assert daily.status == "RESOURCE_EXHAUSTED"
+    assert daily.message == "You exceeded your current quota."
+    assert daily.daily_quota_exhausted is True
+    assert daily.retry_delay_seconds == pytest.approx(5878.732763245)
+
+    rpm = parse_gemini_error_payload(
+        _quota_error_payload(
+            quota_id="GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+            description="Generate content requests per minute limit exceeded.",
+            retry_delay="30s",
+            include_retry_info=False,
+        )
+    )
+    assert rpm.daily_quota_exhausted is False
+    assert rpm.retry_delay_seconds is None
+
+
+@pytest.mark.parametrize(
+    ("quota_metric", "quota_id", "description"),
+    [
+        ("requests_per_day", "other", "other"),
+        ("metric", "GenerateRequestsPerDayPerProjectPerModel-FreeTier", "other"),
+        ("metric", "other", "Daily request limit exceeded."),
+    ],
+)
+def test_parse_gemini_error_payload_checks_all_quota_fields(
+    quota_metric: str, quota_id: str, description: str
+) -> None:
+    info = parse_gemini_error_payload(
+        _quota_error_payload(
+            quota_metric=quota_metric,
+            quota_id=quota_id,
+            description=description,
+            include_retry_info=False,
+        )
+    )
+    assert info.daily_quota_exhausted is True
+    assert info.retry_delay_seconds is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        [],
+        "not-a-dict",
+        5,
+        {},
+        {"error": None},
+        {"error": []},
+        {
+            "error": {
+                "code": "429",
+                "status": 5,
+                "message": 7,
+                "details": "not-a-list",
+            }
+        },
+        {
+            "error": {
+                "details": [
+                    None,
+                    "not-a-dict",
+                    {"@type": 5},
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": "not-a-list",
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": {"bad": True},
+                    },
+                ]
+            }
+        },
+    ],
+)
+def test_parse_gemini_error_payload_tolerates_malformed_shapes(
+    payload: object,
+) -> None:
+    info = parse_gemini_error_payload(payload)
+    assert info.daily_quota_exhausted is False
+    assert info.retry_delay_seconds is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("5878s", 5878.0),
+        ("5878.732763245s", 5878.732763245),
+        (" 0.5s ", 0.5),
+        (30, 30.0),
+        (1.5, 1.5),
+        ("30", None),
+        ("1m", None),
+        ("soon", None),
+        ("", None),
+        ("0s", None),
+        ("-5s", None),
+        (0, None),
+        (-1, None),
+        (True, None),
+        (None, None),
+        (float("nan"), None),
+        (float("inf"), None),
+    ],
+)
+def test_parse_gemini_retry_delay(value: object, expected: float | None) -> None:
+    result = parse_gemini_retry_delay(value)
+    if expected is None:
+        assert result is None
+    else:
+        assert result == pytest.approx(expected)
 
 
 async def test_retries_exhausted_and_non_retryable_errors_fail_closed(

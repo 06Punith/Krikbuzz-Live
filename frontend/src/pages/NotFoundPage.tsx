@@ -15,11 +15,11 @@ export function NotFoundPage() {
         Out of the ground
       </h1>
       <p className="mt-3 max-w-md text-sm leading-relaxed text-slate-400 sm:text-base">
-        That page isn&apos;t part of the match centre. Head back to the live
-        scores and rejoin the action.
+        We couldn&apos;t find that page. Head back to the live scores and rejoin
+        the action.
       </p>
       <Link to="/" className={buttonClasses({ size: "lg", className: "mt-8" })}>
-        Back to match centre
+        Back to home
         <ArrowRightIcon className="size-4" />
       </Link>
     </section>

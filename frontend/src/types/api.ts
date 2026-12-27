@@ -224,6 +224,49 @@ export interface MatchScorecard {
   innings: InningsScorecard[];
 }
 
+export interface InningsStats {
+  innings_number: number;
+  runs: number;
+  wickets: number;
+  legal_balls: number;
+  overs: string;
+  run_rate: number;
+  extras: ExtrasBreakdown;
+  fours: number;
+  sixes: number;
+  dot_balls: number;
+  total_deliveries: number;
+}
+
+export interface MatchStats {
+  match_id: string;
+  cycle_id: string;
+  cycle_number: number;
+  cycle_status: string;
+  cycle_result_summary: string | null;
+  total_deliveries: number;
+  total_runs: number;
+  total_wickets: number;
+  legal_balls: number;
+  overs: string;
+  run_rate: number;
+  fours: number;
+  sixes: number;
+  dot_balls: number;
+  extras: ExtrasBreakdown;
+  innings: InningsStats[];
+  last_seq: number | null;
+  last_event_at: string | null;
+  cycles_completed: number;
+}
+
+export interface SimulateResponse {
+  match_id: string;
+  deliveries: number;
+  last_seq: number | null;
+  match: MatchDetail;
+}
+
 export interface UserRoleCounts {
   total: number;
   fans: number;

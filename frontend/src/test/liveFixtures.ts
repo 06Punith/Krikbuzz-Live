@@ -9,6 +9,7 @@ import type {
   InningsSummaryItem,
   MatchDetail,
   MatchScorecard,
+  MatchStats,
 } from "../types/api";
 import type {
   BallEvent,
@@ -192,6 +193,45 @@ export function makeDetail(
     cycle_status: "live",
     cycle_result_summary: null,
     innings: [brief],
+    ...overrides,
+  };
+}
+
+export function makeStats(overrides: Partial<MatchStats> = {}): MatchStats {
+  return {
+    match_id: "demo",
+    cycle_id: "cycle-1",
+    cycle_number: 1,
+    cycle_status: "live",
+    cycle_result_summary: null,
+    total_deliveries: 2,
+    total_runs: 5,
+    total_wickets: 0,
+    legal_balls: 2,
+    overs: "0.2",
+    run_rate: 15,
+    fours: 1,
+    sixes: 0,
+    dot_balls: 0,
+    extras: { wides: 0, no_balls: 0, byes: 0, leg_byes: 0, total: 0 },
+    innings: [
+      {
+        innings_number: 1,
+        runs: 5,
+        wickets: 0,
+        legal_balls: 2,
+        overs: "0.2",
+        run_rate: 15,
+        extras: { wides: 0, no_balls: 0, byes: 0, leg_byes: 0, total: 0 },
+        fours: 1,
+        sixes: 0,
+        dot_balls: 0,
+        total_deliveries: 2,
+      },
+    ],
+    last_seq: 2,
+    last_event_at: "2026-12-21T10:00:00Z",
+    cycles_completed: 0,
     ...overrides,
   };
 }

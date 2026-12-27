@@ -7,28 +7,28 @@
   --font-display:
     "Barlow Condensed", "Inter Variable", ui-sans-serif, system-ui, sans-serif;
 
-  --color-ink-950: #050910;
-  --color-ink-900: #08101c;
-  --color-ink-850: #0b1524;
-  --color-ink-800: #0f1c2f;
-  --color-ink-700: #16273f;
-  --color-ink-600: #213755;
+  --color-ink-950: #060a10;
+  --color-ink-900: #0a1018;
+  --color-ink-850: #0e1621;
+  --color-ink-800: #13202e;
+  --color-ink-700: #1b2c3f;
+  --color-ink-600: #263b51;
 
-  --color-buzz-100: #f1ffd0;
-  --color-buzz-200: #e6ff9c;
-  --color-buzz-300: #d7ff66;
-  --color-buzz-400: #c6f53c;
-  --color-buzz-500: #a8da20;
-  --color-buzz-600: #83b012;
+  --color-buzz-100: #e8fff4;
+  --color-buzz-200: #c4f7de;
+  --color-buzz-300: #8eeac3;
+  --color-buzz-400: #3ad58f;
+  --color-buzz-500: #23b476;
+  --color-buzz-600: #198c5c;
 
-  --color-ice-300: #a8e6ff;
-  --color-ice-400: #6fd6ff;
-  --color-ice-500: #2fb9ef;
+  --color-ice-300: #a9d8ee;
+  --color-ice-400: #6db6df;
+  --color-ice-500: #438fbd;
 
-  --color-flare-400: #ff7a7e;
-  --color-flare-500: #ff4d5e;
+  --color-flare-400: #ff8588;
+  --color-flare-500: #e5484d;
 
-  --color-gold-400: #ffc266;
+  --color-gold-400: #e9b65b;
 }
 
 @layer base {
@@ -41,17 +41,12 @@
   body {
     @apply bg-ink-950 font-sans text-slate-100 antialiased;
     min-height: 100dvh;
-    background-image:
-      radial-gradient(
-        1100px 600px at 85% -10%,
-        rgba(198, 245, 60, 0.07),
-        transparent 60%
-      ),
-      radial-gradient(
-        900px 500px at -10% 20%,
-        rgba(111, 214, 255, 0.06),
-        transparent 55%
-      );
+    background-color: var(--color-ink-950);
+    background-image: radial-gradient(
+      1200px 520px at 50% -12%,
+      rgba(58, 213, 143, 0.05),
+      transparent 65%
+    );
     background-attachment: fixed;
   }
 
@@ -111,10 +106,11 @@
 }
 
 .scoreboard-grid {
-  background-image:
-    linear-gradient(to right, rgba(198, 245, 60, 0.05) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(198, 245, 60, 0.05) 1px, transparent 1px);
-  background-size: 28px 28px;
+  background-image: linear-gradient(
+    180deg,
+    rgba(58, 213, 143, 0.045),
+    transparent 38%
+  );
 }
 
 .text-outline {

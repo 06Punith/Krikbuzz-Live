@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 import pytest
 from httpx import AsyncClient
 from redis.exceptions import RedisError
@@ -283,6 +285,76 @@ async def test_moderation_failures_and_missing_key_return_503(
     assert "temporarily unavailable" in response.json()["detail"].lower()
     assert secret_text not in caplog.text
 
+    assert await _chat_rows() == []
+    assert await _outbox_events("chat") == []
+
+
+async def test_daily_quota_moderation_429_returns_503_without_persisting(
+    client: AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await initialize_demo()
+    _, headers = await make_fan(name="Quota Fan")
+    secret_text = "private quota fan text"
+    quota_payload = {
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "You exceeded your current quota.",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [
+                        {
+                            "quotaMetric": (
+                                "generativelanguage.googleapis.com/"
+                                "generate_content_free_tier_requests"
+                            ),
+                            "quotaId": (
+                                "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+                            ),
+                            "description": (
+                                "Generate content requests per day limit exceeded."
+                            ),
+                        }
+                    ],
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "300s",
+                },
+            ],
+        }
+    }
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(429, json=quota_payload)
+
+    provider = GeminiModerationProvider(
+        api_key="gemini-chat-quota-test-key",
+        model="gemini-chat-quota-test-model",
+        base_url="https://chat-quota.example.test/v1beta",
+        timeout_seconds=5.0,
+        max_retries=2,
+        transport=httpx.MockTransport(handler),
+    )
+    caplog.set_level(logging.DEBUG)
+    with moderation_provider(provider):
+        first = await _post_chat(client, headers, secret_text)
+        second = await _post_chat(client, headers, f"{secret_text} again")
+
+    expected_detail = (
+        "Chat moderation is temporarily unavailable. Please try again later."
+    )
+    assert first.status_code == 503
+    assert first.json()["detail"] == expected_detail
+    assert second.status_code == 503
+    assert second.json()["detail"] == expected_detail
+    assert len(calls) == 1
+    assert "gemini-chat-quota-test-key" not in caplog.text
+    assert secret_text not in caplog.text
     assert await _chat_rows() == []
     assert await _outbox_events("chat") == []
 

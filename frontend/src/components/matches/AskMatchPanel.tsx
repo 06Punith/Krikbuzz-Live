@@ -112,8 +112,8 @@ export function AskMatchPanel({
         Ask the match
       </h2>
       <p className="mt-2 text-xs leading-relaxed text-slate-400">
-        Answers are built only from persisted match facts in PostgreSQL.
-        Unsupported questions are refused instead of invented.
+        Answers come only from the facts of this match. Questions outside the
+        match are declined instead of guessed.
       </p>
 
       {!isAuthenticated ? (
@@ -227,8 +227,8 @@ export function AskMatchPanel({
               </p>
               {response.refused ? (
                 <p className="mt-3 border-t border-white/[0.08] pt-2.5 text-[11px] leading-relaxed text-slate-400">
-                  This question cannot be answered from persisted match facts, so
-                  no AI-generated answer was produced.
+                  This question cannot be answered from the match data, so no
+                  AI-generated answer was produced.
                 </p>
               ) : response.is_fallback ? (
                 <p className="mt-3 border-t border-white/[0.08] pt-2.5 text-[11px] leading-relaxed text-slate-400">
@@ -238,7 +238,7 @@ export function AskMatchPanel({
                 </p>
               ) : (
                 <p className="mt-3 border-t border-white/[0.08] pt-2.5 text-[11px] leading-relaxed text-slate-400">
-                  Grounded AI answer · facts retrieved from persisted match data.
+                  Grounded in the facts of this match.
                 </p>
               )}
             </div>

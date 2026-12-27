@@ -62,9 +62,9 @@ class Settings(BaseSettings):
 
     # Real AI moderation provider. The key is required for chat to work; when it
     # is missing or the provider fails, moderation fails closed with HTTP 503.
-    ai_provider: Literal["gemini"] = "gemini"
+    ai_provider: Literal["gemini", "groq"] = "gemini"
     gemini_api_key: str = ""
-    gemini_model: str = Field(default="gemini-2.0-flash", min_length=1, max_length=120)
+    gemini_model: str = Field(default="gemini-3.6-flash", min_length=1, max_length=120)
     gemini_api_base_url: str = Field(
         default="https://generativelanguage.googleapis.com/v1beta",
         min_length=1,
@@ -73,6 +73,17 @@ class Settings(BaseSettings):
     gemini_timeout_seconds: float = Field(default=8.0, gt=0, le=60)
     # Additional attempts after the first request on transient failures.
     gemini_max_retries: int = Field(default=2, ge=0, le=5)
+
+    # Groq OpenAI-compatible provider (optional).
+    groq_api_key: str = ""
+    groq_model: str = Field(default="allam-2-7b", min_length=1, max_length=120)
+    groq_api_base_url: str = Field(
+        default="https://api.groq.com/openai/v1",
+        min_length=1,
+        max_length=240,
+    )
+    groq_timeout_seconds: float = Field(default=8.0, gt=0, le=60)
+    groq_max_retries: int = Field(default=2, ge=0, le=5)
 
     # The simulator must persist a delivery at least every 3 seconds.
     simulator_interval_seconds: float = Field(default=2.5, gt=0, le=3.0)

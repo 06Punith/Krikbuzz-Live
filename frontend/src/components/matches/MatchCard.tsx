@@ -1,97 +1,210 @@
 import { Link } from "react-router-dom";
 
+import { useLiveMatch, type UseLiveMatchResult } from "../../hooks/useLiveMatch";
 import type { MatchSummary } from "../../types/api";
+import { cn } from "../../utils/cn";
+import {
+  buildMatchCardView,
+  liveFeedPresentation,
+  matchStatusBadge,
+} from "../../utils/matchCard";
 import { Badge, Card } from "../ui/Card";
-import { ArrowRightIcon, BallIcon } from "../ui/icons";
+import { ArrowRightIcon } from "../ui/icons";
 
-export function MatchCard({ match }: { match: MatchSummary }) {
-  const isLive = match.status === "live";
-  const teams = match.teams ?? [];
+function MatchCardFrame({
+  match,
+  live,
+}: {
+  match: MatchSummary;
+  live?: UseLiveMatchResult;
+}) {
+  const view = buildMatchCardView(
+    match,
+    live
+      ? {
+          detail: live.detail,
+          scorecard: live.scorecard,
+          innings: live.innings,
+        }
+      : undefined,
+  );
+  const status = matchStatusBadge(view.status, view.isSimulated);
+  const feed = live
+    ? liveFeedPresentation({
+        phase: live.phase,
+        connectionStatus: live.connectionStatus,
+        recovering: live.recovering,
+        attempt: live.reconnectAttempt,
+        lastCloseCode: live.lastCloseCode,
+      })
+    : null;
+  const hasId = view.id.trim().length > 0;
+  const href = `/matches/${encodeURIComponent(view.id)}`;
+  const showMeta = Boolean(feed) || view.runRate !== null;
 
-  return (
-    <Card className="group relative overflow-hidden p-5 transition-all duration-300 hover:-translate-y-0.5 hover:border-buzz-400/30">
-      <div
-        className="pointer-events-none absolute -right-16 -top-16 size-40 rounded-full bg-buzz-400/10 blur-2xl transition-opacity duration-300 group-hover:opacity-100 sm:opacity-0"
-        aria-hidden="true"
-      />
-      <div className="relative flex items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {isLive ? (
-            <Badge tone="live">
-              <span className="size-1.5 animate-pulse rounded-full bg-flare-500" />
-              Live
-            </Badge>
-          ) : (
-            <Badge tone="neutral">{match.status}</Badge>
-          )}
-          {match.is_simulated && <Badge tone="lime">Simulated</Badge>}
+  const card = (
+    <Card
+      className={cn(
+        "relative h-full overflow-hidden p-4 sm:p-5 transition-all duration-200",
+        hasId &&
+          "group-hover:-translate-y-0.5 group-hover:border-buzz-400/30 group-hover:bg-ink-850 group-focus-visible:border-buzz-400/40",
+      )}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <Badge tone={status.tone}>
+            {status.pulse && (
+              <span
+                className={cn(
+                  "size-1.5 animate-pulse rounded-full",
+                  view.isSimulated ? "bg-gold-400" : "bg-flare-500",
+                )}
+                aria-hidden="true"
+              />
+            )}
+            {status.label}
+          </Badge>
         </div>
-        <span className="font-mono text-[11px] uppercase tracking-wider text-slate-500">
-          {match.format}
+        <span className="shrink-0 pt-0.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+          {view.format || "—"}
         </span>
       </div>
 
-      <h3 className="relative mt-4 font-display text-2xl font-bold uppercase leading-tight tracking-wide text-white">
-        {match.name}
+      <h3 className="mt-3 font-display text-xl font-bold uppercase leading-tight tracking-wide text-white sm:text-2xl">
+        {view.name}
       </h3>
 
-      {teams.length > 0 ? (
-        <ul className="relative mt-4 space-y-2.5">
-          {teams.map((team) => (
+      {view.teams.length > 0 ? (
+        <ul className="mt-3.5 space-y-2">
+          {view.teams.map((team) => (
             <li
-              key={team.short_name}
-              className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-ink-950/60 px-3.5 py-2.5"
+              key={team.key}
+              className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-ink-950/55 px-3 py-2"
             >
-              <span className="flex items-center gap-2 text-sm font-semibold text-slate-200">
-                <span className="flex size-7 items-center justify-center rounded-lg bg-white/[0.06] font-display text-xs font-bold uppercase text-buzz-300">
-                  {team.short_name}
+              <span className="flex min-w-0 items-center gap-2.5">
+                <span
+                  className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/[0.06] font-display text-xs font-bold uppercase text-buzz-300"
+                  aria-hidden="true"
+                >
+                  {team.shortName}
                 </span>
-                {team.name}
+                <span
+                  className="min-w-0 truncate text-sm font-semibold text-slate-200"
+                  title={team.name}
+                >
+                  {team.name}
+                </span>
               </span>
-              {typeof team.runs === "number" && (
-                <span className="font-display text-xl font-bold tabular-nums text-white">
-                  {team.runs}/{team.wickets ?? 0}
-                  {team.overs ? (
-                    <span className="ml-1.5 font-sans text-xs font-medium text-slate-500">
-                      ({team.overs})
-                    </span>
-                  ) : null}
-                </span>
-              )}
+              <span className="shrink-0 text-right">
+                {team.runs !== null ? (
+                  <span className="font-display text-xl font-bold tabular-nums text-white">
+                    {team.runs}
+                    {team.wickets !== null ? `/${team.wickets}` : ""}
+                    {team.overs ? (
+                      <span className="ml-1.5 font-sans text-xs font-medium text-slate-500">
+                        ({team.overs})
+                      </span>
+                    ) : null}
+                  </span>
+                ) : (
+                  <span className="text-xs font-medium text-slate-500">
+                    Yet to bat
+                  </span>
+                )}
+              </span>
             </li>
           ))}
         </ul>
       ) : (
-        <p className="relative mt-3 text-sm text-slate-400">
-          Scores appear here as the simulator persists deliveries.
+        <p className="mt-3.5 rounded-lg border border-dashed border-white/10 bg-ink-950/40 px-3 py-3 text-sm text-slate-400">
+          {view.isSimulated
+            ? "Team scores are not available yet. They appear here as the match unfolds."
+            : "Team scores are not available yet."}
         </p>
       )}
 
-      <div className="relative mt-5 flex items-center justify-between border-t border-white/[0.06] pt-3.5 text-[11px] text-slate-500">
-        <span className="inline-flex items-center gap-1.5">
-          <BallIcon className="size-3.5 text-buzz-400" />
-          Match ID{" "}
-          <code className="rounded bg-white/[0.06] px-1 font-mono text-buzz-300">
-            {match.id}
-          </code>
-        </span>
-        {typeof match.run_rate === "number" && (
-          <span className="tabular-nums">
-            RR{" "}
-            <span className="font-semibold text-slate-300">
-              {match.run_rate.toFixed(2)}
-            </span>
+      {showMeta && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-white/[0.06] pt-3 text-[11px] text-slate-500">
+          <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+            {feed && (
+              <span
+                data-live-feed-status={feed.state}
+                title={feed.detail}
+                className="inline-flex items-center gap-1.5"
+              >
+                <span
+                  className={cn("size-1.5 rounded-full", feed.dotClass)}
+                  aria-hidden="true"
+                />
+                {feed.label}
+              </span>
+            )}
           </span>
-        )}
-      </div>
+          {view.runRate !== null && (
+            <span className="shrink-0 tabular-nums">
+              RR{" "}
+              <span className="font-semibold text-slate-300">
+                {view.runRate.toFixed(2)}
+              </span>
+            </span>
+          )}
+        </div>
+      )}
 
-      <Link
-        to={`/matches/${encodeURIComponent(match.id)}`}
-        className="relative mt-4 inline-flex items-center gap-1.5 text-sm font-semibold text-buzz-300 transition-colors hover:text-buzz-200"
-      >
-        Open match centre
-        <ArrowRightIcon className="size-4" />
-      </Link>
+      {hasId ? (
+        <span className="mt-3.5 inline-flex items-center gap-1.5 text-sm font-semibold text-buzz-300 transition-colors group-hover:text-buzz-200">
+          Open match centre
+          <ArrowRightIcon
+            className="size-4 transition-transform duration-200 group-hover:translate-x-0.5"
+            aria-hidden="true"
+          />
+        </span>
+      ) : (
+        <span className="mt-3.5 inline-flex items-center gap-1.5 text-sm font-medium text-slate-500">
+          Match centre unavailable
+        </span>
+      )}
     </Card>
   );
+
+  if (!hasId) {
+    return (
+      <div
+        data-match-id={view.id}
+        data-match-status={view.status}
+        data-simulated={view.isSimulated ? "true" : "false"}
+        className="h-full"
+      >
+        {card}
+      </div>
+    );
+  }
+
+  return (
+    <Link
+      to={href}
+      aria-label={`Open match centre: ${view.name}`}
+      data-match-id={view.id}
+      data-match-status={view.status}
+      data-simulated={view.isSimulated ? "true" : "false"}
+      className="group block h-full touch-manipulation rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-buzz-400"
+    >
+      {card}
+    </Link>
+  );
+}
+
+function LiveMatchCard({ match }: { match: MatchSummary }) {
+  // Landing cards consume the same replay-safe live hook as the match centre,
+  // so scores, overs and run rate update from persisted deliveries without
+  // duplicating realtime logic or inventing client-side cricket maths.
+  const live = useLiveMatch(match.id);
+  return <MatchCardFrame match={match} live={live} />;
+}
+
+export function MatchCard({ match }: { match: MatchSummary }) {
+  const isLive =
+    match.status.trim().toLowerCase() === "live" && match.id.trim() !== "";
+  if (isLive) return <LiveMatchCard match={match} />;
+  return <MatchCardFrame match={match} />;
 }

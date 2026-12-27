@@ -40,6 +40,7 @@ from httpx import ASGITransport, AsyncClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 from sqlalchemy.engine import make_url  # noqa: E402
 
+from app.ai.gemini_client import reset_gemini_quota_cooldowns  # noqa: E402
 from app.db.redis import get_redis  # noqa: E402
 from app.db.session import dispose_database, get_engine  # noqa: E402
 from app.main import app  # noqa: E402
@@ -90,6 +91,13 @@ async def migrated_database():
     await dispose_database()
     redis = get_redis()
     await redis.aclose()
+
+
+@pytest.fixture(autouse=True)
+def clean_quota_cooldowns():
+    reset_gemini_quota_cooldowns()
+    yield
+    reset_gemini_quota_cooldowns()
 
 
 @pytest.fixture(autouse=True)

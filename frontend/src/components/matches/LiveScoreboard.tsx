@@ -145,7 +145,12 @@ export function LiveScoreboard({
   const recentSeqs = innings
     ? deliveriesForInnings(deliveries, innings.inningsId).slice(-8)
     : [];
-  const cycleNumber = scorecard?.cycle_number ?? detail.cycle_number;
+  const statusText =
+    detail.status === "live"
+      ? "Live"
+      : detail.status === "completed"
+        ? "Completed"
+        : detail.status;
 
   return (
     <Card className="scoreboard-grid relative overflow-hidden p-5 sm:p-7">
@@ -170,13 +175,9 @@ export function LiveScoreboard({
               {detail.status === "live" && (
                 <span className="size-1.5 animate-pulse rounded-full bg-flare-500" />
               )}
-              {detail.status}
+              {statusText}
             </Badge>
             <Badge tone="neutral">{detail.format}</Badge>
-            {typeof cycleNumber === "number" && (
-              <Badge tone="neutral">Cycle {cycleNumber}</Badge>
-            )}
-            <Badge tone="neutral">Match ID {detail.id}</Badge>
           </div>
         </div>
 
@@ -202,7 +203,7 @@ export function LiveScoreboard({
       <div className="relative mt-6 grid gap-3 sm:grid-cols-2">
         {rows.length === 0 ? (
           <p className="rounded-xl border border-dashed border-white/10 bg-ink-950/40 px-4 py-4 text-sm text-slate-400 sm:col-span-2">
-            Waiting for the scorecard to arrive from the backend.
+            Waiting for the scorecard to load.
           </p>
         ) : (
           rows.map((row) => (
@@ -252,7 +253,7 @@ export function LiveScoreboard({
       </div>
 
       {innings ? (
-        <div className="relative mt-5 grid gap-4 lg:grid-cols-[1.05fr_0.95fr]">
+        <div className="relative mt-5 grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)]">
           <div className="rounded-2xl border border-white/[0.07] bg-ink-950/50 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-[11px] font-bold uppercase tracking-[0.18em] text-slate-500">
@@ -300,15 +301,12 @@ export function LiveScoreboard({
             <div className="mt-4 border-t border-white/[0.06] pt-3">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-[11px] font-bold uppercase tracking-[0.18em] text-slate-500">
-                  Recent ball sequence
+                  Recent balls
                 </h3>
-                <span className="font-mono text-[10px] text-slate-500">
-                  seq #{latestDelivery?.seq ?? "—"}
-                </span>
               </div>
               {recentSeqs.length === 0 ? (
                 <p className="mt-2 text-xs text-slate-500">
-                  No persisted deliveries in this innings yet.
+                  No deliveries in this innings yet.
                 </p>
               ) : (
                 <ol className="mt-2 flex flex-wrap gap-1.5" aria-label="Recent ball sequence">
@@ -317,11 +315,11 @@ export function LiveScoreboard({
                       key={delivery.seq}
                       aria-label={`Sequence ${delivery.seq}, over ${formatDeliveryPosition(delivery)}, ${deliveryOutcomeLabel(delivery)}`}
                       className={cn(
-                        "rounded-lg border px-2 py-1 font-mono text-[11px] font-semibold tabular-nums",
+                        "min-w-7 rounded-lg border px-2 py-1 text-center font-display text-sm font-bold tabular-nums",
                         deliveryChipClasses(delivery),
                       )}
                     >
-                      #{delivery.seq}
+                      {delivery.isWicket ? "W" : delivery.totalRuns}
                     </li>
                   ))}
                 </ol>
@@ -336,14 +334,14 @@ export function LiveScoreboard({
                   Current over
                 </h3>
                 {latestDelivery && (
-                  <span className="font-mono text-[10px] text-slate-500">
-                    over {latestDelivery.overNumber}
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                    Over {latestDelivery.overNumber}
                   </span>
                 )}
               </div>
               {currentOver.length === 0 ? (
                 <p className="mt-2 text-xs text-slate-500">
-                  No deliveries in the current over yet.
+                  No balls bowled in the current over yet.
                 </p>
               ) : (
                 <ol
@@ -353,7 +351,7 @@ export function LiveScoreboard({
                   {currentOver.map((delivery) => (
                     <li
                       key={delivery.seq}
-                      title={`Seq #${delivery.seq}: ${deliveryOutcomeLabel(delivery)}`}
+                      title={deliveryOutcomeLabel(delivery)}
                       aria-label={`Seq ${delivery.seq}, over ${formatDeliveryPosition(delivery)}, ${deliveryOutcomeLabel(delivery)}`}
                       className={cn(
                         "flex size-9 items-center justify-center rounded-full border font-display text-base font-bold tabular-nums",
@@ -363,9 +361,6 @@ export function LiveScoreboard({
                       {delivery.isWicket ? "W" : delivery.totalRuns}
                     </li>
                   ))}
-                  <li className="ml-1 font-mono text-[10px] text-slate-500">
-                    seq #{latestDelivery?.seq ?? "—"}
-                  </li>
                 </ol>
               )}
             </div>
@@ -385,8 +380,8 @@ export function LiveScoreboard({
                     >
                       {deliveryOutcomeLabel(latestDelivery)}
                     </span>
-                    <span className="font-mono text-[11px] text-slate-400">
-                      #{latestDelivery.seq} · {formatDeliveryPosition(latestDelivery)}
+                    <span className="text-[11px] font-medium text-slate-400">
+                      Over {formatDeliveryPosition(latestDelivery)}
                     </span>
                   </div>
                   <p className="mt-2 text-sm text-slate-300">
@@ -411,14 +406,10 @@ export function LiveScoreboard({
                         : ""}
                     </p>
                   )}
-                  <p className="mt-1 text-[11px] text-slate-500">
-                    Source: {latestDelivery.source} · persisted delivery #
-                    {latestDelivery.seq}
-                  </p>
                 </div>
               ) : (
                 <p className="mt-2 text-xs text-slate-500">
-                  No delivery has been persisted for this innings yet.
+                  No deliveries yet in this innings.
                 </p>
               )}
             </div>
@@ -426,8 +417,7 @@ export function LiveScoreboard({
         </div>
       ) : (
         <p className="relative mt-5 rounded-2xl border border-dashed border-white/10 bg-ink-950/40 px-4 py-5 text-sm text-slate-400">
-          The scorecard is syncing. The live scoreboard will populate as soon as the
-          authoritative innings snapshot arrives.
+          The scoreboard will fill in as soon as the innings begins.
         </p>
       )}
     </Card>

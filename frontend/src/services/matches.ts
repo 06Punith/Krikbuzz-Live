@@ -2,6 +2,7 @@ import type {
   BallListResponse,
   MatchDetail,
   MatchScorecard,
+  MatchStats,
   MatchSummary,
 } from "../types/api";
 import { apiFetch } from "./api";
@@ -21,6 +22,13 @@ export const matchesApi = {
   scorecard(matchId: string, signal?: AbortSignal): Promise<MatchScorecard> {
     return apiFetch<MatchScorecard>(
       `/api/matches/${encodeURIComponent(matchId)}/scorecard`,
+      { auth: false, signal },
+    );
+  },
+
+  stats(matchId: string, signal?: AbortSignal): Promise<MatchStats> {
+    return apiFetch<MatchStats>(
+      `/api/matches/${encodeURIComponent(matchId)}/stats`,
       { auth: false, signal },
     );
   },

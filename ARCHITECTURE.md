@@ -1,16 +1,24 @@
 # Krikbuzz Live — Architecture
 
-> Status: **Phases 0–5 complete** (Phase 6 and later await explicit developer
-> approval). Accounts, cricket scoring engine, PostgreSQL model, read APIs,
-> autonomous `demo` simulator, transactional outbox publisher, Redis Pub/Sub
-> fan-out, `/ws` WebSocket feed, the React live match centre with replay-safe
-> reconnect/gap recovery, over predictions with exactly-once settlement, live
-> leaderboard, persistent AI-moderated fan chat, and grounded AI commentary,
-> Ask the Match and innings summaries through a durable `ai_jobs` queue and
-> dedicated `ai-worker` (with labelled deterministic fallbacks) are implemented
-> and verified. Sections marked _(planned)_ describe design for later phases
-> and are not claimed as built.
+> Status (reviewed **26 Dec 2026**): **Phases 0–5 complete** (Phase 6 and later
+> await explicit developer approval; final submission verification sprint is in
+> the working tree). Accounts, cricket scoring engine, PostgreSQL model, read
+> APIs, autonomous `demo` simulator, transactional outbox publisher, Redis
+> Pub/Sub fan-out, `/ws` WebSocket feed, the React live match centre with
+> replay-safe reconnect/gap recovery, over predictions with exactly-once
+> settlement, live leaderboard, persistent AI-moderated fan chat, and grounded
+> AI commentary, Ask the Match and innings summaries through a durable `ai_jobs`
+> queue and dedicated `ai-worker` (with labelled deterministic fallbacks) are
+> implemented and verified. A real Gemini key is configured locally: real
+> `gemini-3.6-flash` commentary was persisted (6 rows), while live chat
+> accepted/rejected verdicts are blocked by Free Tier daily quota exhaustion;
+> quota-aware non-retryable cooldown handling keeps chat fail-closed and
+> grounded AI on labelled fallback during cooldown. Sections marked _(planned)_
+> describe design for later phases and are not claimed as built.
 > See `IMPLEMENTATION_STATUS.md` for evidence and phase gates,
+> [`docs/FINAL_SUBMISSION_VERIFICATION.md`](docs/FINAL_SUBMISSION_VERIFICATION.md)
+> for the 26 Dec 2026 verification report, [`DEMO_GUIDE.md`](DEMO_GUIDE.md) for
+> the evaluator demo sequence,
 > [`docs/PHASE31_TEST_REPORT.md`](docs/PHASE31_TEST_REPORT.md) for measured
 > load/latency results,
 > [`docs/PHASE4_FINAL_VERIFICATION.md`](docs/PHASE4_FINAL_VERIFICATION.md) for
@@ -419,9 +427,11 @@ docs/                 DATABASE_SCHEMA.md, phase reports and protocol notes
     dependency override. Logs omit message content and API key.
   - `scripts/moderation_smoke.py` covers a six-category real-key matrix
     (normal cricket discussion, cricket criticism, harassment, hate, threat,
-    targeted degradation) when `GEMINI_API_KEY` is supplied. Only its
-    missing-key path (exit `2`, no network call) was verified locally; no real
-    key was available here, so the live smoke run is honestly unrun.
+    targeted degradation) when `GEMINI_API_KEY` is supplied. At Phase 4
+    verification time (2026-12-22) only its missing-key path was verified; a
+    real key was later configured, and on 26 Dec 2026 the smoke run reached
+    Google but exited `1` because the Free Tier daily quota was exhausted (see
+    sections 11, 17 and 18 for current behaviour).
 - **Realtime extension:** accepted chat writes `chat_messages` + `chat`
   outbox event `{"type":"chat","message":{id,match_id,user:{name},text,
   created_at}}` atomically; settlement writes `{"type":"leaderboard",
@@ -445,7 +455,8 @@ docs/                 DATABASE_SCHEMA.md, phase reports and protocol notes
   25 persisted deliveries, 1,300 ball frames, 0 missing/duplicates/out-of-order/
   gaps/disconnects, live latency p50 0.113 s / p95 0.157 s / max 0.168 s; all
   six containers healthy with migration `0003_predictions_chat` applied. Real
-  Gemini smoke remains unrun without a key.
+  Gemini smoke was unrun at that time (no key); current key/quota status is
+  recorded in sections 11, 17 and 18.
 
 ### Phase 5 — grounded AI commentary, Ask the Match, innings summaries and AI worker
 
@@ -538,17 +549,21 @@ docs/                 DATABASE_SCHEMA.md, phase reports and protocol notes
   replay; fresh 50-client probe through Nginx: 50/50 ready, 25 deliveries,
   1,300 ball frames, 0 missing/duplicates/out-of-order/gaps/disconnects, p50
   0.116 s / p95 0.164 s / max 0.206 s; live browser verified fallback/refusal/
-  validation Ask states and 100→239 commentary / 20 summary fallback rows. Real
-  Gemini calls remain unverified without a key; see
-  `docs/PHASE5_FINAL_VERIFICATION.md`.
+  validation Ask states and 100→239 commentary / 20 summary fallback rows. At
+  that time real Gemini calls were unverified without a key; a key was later
+  configured and 6 real `gemini-3.6-flash` commentary rows were persisted on
+  24 and 26 Dec 2026 before the daily quota was exhausted. Current status is in
+  sections 11, 17 and 18 and `docs/FINAL_SUBMISSION_VERIFICATION.md`.
 
 ### Not yet implemented
 
 PWA/service worker/Web Push/voice (Phase 6), verification hardening and load/
 security/accessibility review (Phase 7), production deployment independent of
-the developer's machine (Phase 8). Real-key Gemini operational verification for
-moderation and grounded AI also remains pending a key. See
-`IMPLEMENTATION_STATUS.md`.
+the developer's machine (Phase 8). A real Gemini key is configured locally and
+real grounded commentary was persisted; live chat accepted/rejected verdict
+verification is currently blocked by Free Tier daily quota exhaustion (covered
+by mocked-transport tests). See `IMPLEMENTATION_STATUS.md` and
+`docs/FINAL_SUBMISSION_VERIFICATION.md`.
 
 ## 5. Data model
 
@@ -858,6 +873,21 @@ simulation are separate modules.
   return `422` and are never persisted or broadcast. Missing key, provider
   errors, exhausted retries or malformed/invalid model output return `503`
   (fail closed), never silent acceptance.
+- **Quota-aware Gemini errors (shared `GeminiJsonClient`):** 429 bodies are
+  parsed safely (missing/malformed JSON never crashes). Structured
+  `QuotaFailure` details are classified via `quotaMetric`/`quotaId`/`description`
+  matching `per-day`/`daily` (RPD) versus temporary rate limits (RPM/TPM);
+  `RetryInfo.retryDelay` (for example `"5878s"`) is parsed when present. A
+  confirmed daily-quota 429 raises `GeminiDailyQuotaExhaustedError` immediately
+  with **no retry**, sets a bounded process-local cooldown (`OrderedDict`, max 64
+  entries keyed by `(base_url, model, sha256(api_key))`; delay from `RetryInfo`
+  capped at 24 h, or 60 s when missing/unparseable) and later requests skip the
+  upstream call and fail closed with the same fixed `503`. Logs contain only
+  status, exception class and cooldown seconds — never keys, prompts, messages
+  or response bodies. Temporary 429s, transport/timeout and HTTP 500/502/503/504
+  failures keep bounded retry/backoff. Cooldowns are per process (`backend` and
+  `ai-worker` separately) and reset on restart; no new Redis/PostgreSQL
+  infrastructure is required.
 - Accepted messages are persisted with their `chat` outbox event in one
   transaction, then delivered through the existing outbox publisher → Redis
   Pub/Sub → `/ws` path. `GET /api/matches/:id/chat` serves accepted history
@@ -876,11 +906,15 @@ explicit application queries.
 - **Provider interface:** `GroundedProvider` protocol with production
   `GeminiGroundedProvider` (shared `GeminiJsonClient` transport: `x-goog-api-key`
   header, configurable base URL/model/timeout/retries, JSON MIME structured
-  output, strict parsing/validation, transient retries, safety blocks mapped to
-  provider errors). A scripted provider is used only in tests. Missing key,
-  provider errors, malformed/invalid output all fail into deterministic factual
-  fallbacks explicitly labelled `provider="fallback"`, `is_fallback=true`,
-  `model=null`; fallback text is never presented as AI-generated.
+  output, strict parsing/validation, transient retries, quota-aware daily-quota
+  cooldown skips, safety blocks mapped to provider errors). A scripted provider
+  is used only in tests. Missing key, provider errors (including confirmed
+  daily-quota exhaustion/cooldown), malformed/invalid output all fail into
+  deterministic factual fallbacks explicitly labelled `provider="fallback"`,
+  `is_fallback=true`, `model=null`; fallback text is never presented as
+  AI-generated. Real Gemini `gemini-3.6-flash` commentary generated 6 persisted
+  `provider="gemini"` rows on 24 and 26 Dec 2026 before the daily quota was
+  exhausted.
 - **Commentary:** every persisted ball inserts one `commentary` job in the
   scoring transaction. Facts come from the persisted delivery plus the post-ball
   innings score aggregate. The worker validates output against those facts and
@@ -968,8 +1002,10 @@ explicit application queries.
   only in `x-goog-api-key`; logs omit keys and untrusted prompt text. `ai-worker`
   claims jobs with leases and fences result writes so concurrent/stale workers
   cannot corrupt results; outbox events are written in the same transaction as
-  results. No real-key Gemini verification was possible here (see Phase 5
-  report).
+  results. A real key is configured locally and produced 6 persisted Gemini
+  commentary rows; live accepted/rejected Gemini chat verdicts remain unverified
+  while Free Tier daily quota is exhausted (see
+  `docs/FINAL_SUBMISSION_VERIFICATION.md`).
 - WebSocket `/ws`: `matchId` restricted to a safe alphabet because it is part of
   the Redis channel; `since` bounded to bigint; optional tokens are validated
   with the same JWT/revocation/DB-active-user checks as REST (fail closed `1011`
@@ -1013,16 +1049,25 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
   (`AI_WORKER_POLL_INTERVAL_SECONDS=0.25`, `AI_WORKER_LEASE_SECONDS=30`,
   `AI_WORKER_RETRY_SECONDS=2`, `AI_WORKER_MAX_ATTEMPTS=3`,
   `ASK_RATE_LIMIT_REQUESTS=10`, `ASK_RATE_LIMIT_WINDOW_SECONDS=60`,
-  `ASK_MAX_QUESTION_LENGTH=500`; with an empty `GEMINI_API_KEY` the worker and
-  Ask settle as labelled deterministic fallbacks). Real-key Gemini calls for
-  moderation, commentary, summaries and Ask were not executed on this machine.
+  `ASK_MAX_QUESTION_LENGTH=500`; with an empty `GEMINI_API_KEY`, during daily
+  quota cooldown, or on provider failure the worker and Ask settle as labelled
+  deterministic fallbacks). The local stack was rebuilt and re-verified on
+  26 Dec 2026: all seven containers healthy, `/api/health/ready` returned
+  database/redis `ok`, and the live verification script passed 53/53 checks.
+  Real `gemini-3.6-flash` commentary was persisted (6 rows); live chat
+  accepted/rejected verdicts could not be verified because Google Free Tier
+  daily quota (20 RPD) was exhausted.
 - Chat moderation configuration lives in `x-backend-env` and `.env.example`
   (`AI_PROVIDER=gemini`, `GEMINI_API_KEY`, `GEMINI_MODEL`,
   `GEMINI_API_BASE_URL`, `GEMINI_TIMEOUT_SECONDS`, `GEMINI_MAX_RETRIES`,
   `CHAT_RATE_LIMIT_MESSAGES=5`, `CHAT_RATE_LIMIT_WINDOW_SECONDS=10`). With an
-  empty key, chat POST fails closed with `503`; a real key is required for live
-  chat. The real-key smoke script `scripts/moderation_smoke.py` was not run
-  with a real key on this machine.
+  empty key, a confirmed daily-quota cooldown, or provider failure, chat POST
+  fails closed with `503` and the fixed detail `"Chat moderation is temporarily
+  unavailable. Please try again later."`; nothing is persisted or broadcast. On
+  26 Dec 2026 the real-key smoke script reached Google, made one upstream call
+  for the first sample and exited `1` with a daily-quota provider error; live
+  chat POSTs showed one upstream 429 followed by cooldown-skipped `503`s. Local
+  Compose serves HTTP only; production deployment is not implemented (Phase 8).
 - Production requires external managed PostgreSQL/Redis (or durable volumes), a
   strong `SECRET_KEY`, explicit CORS origins, HTTPS/WSS termination, a managed
   Gemini API key, and long-running workers. No paid resource will be provisioned
@@ -1126,15 +1171,19 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
   DB numbers).
 - Engagement settings (`.env.example`): `CHAT_RATE_LIMIT_MESSAGES=5`,
   `CHAT_RATE_LIMIT_WINDOW_SECONDS=10`, `AI_PROVIDER=gemini`, `GEMINI_API_KEY`
-  (empty by default; chat POST fails closed `503` without it), `GEMINI_MODEL`,
-  `GEMINI_API_BASE_URL`, `GEMINI_TIMEOUT_SECONDS=8`, `GEMINI_MAX_RETRIES=2`.
+  (empty by default; never commit a real key; chat POST fails closed `503`
+  without it or during quota cooldown), `GEMINI_MODEL=gemini-3.6-flash`
+  (`gemini-2.0-flash` was shut down on 1 June 2026), `GEMINI_API_BASE_URL`,
+  `GEMINI_TIMEOUT_SECONDS=8`, `GEMINI_MAX_RETRIES=2` (transient attempts only;
+  confirmed daily-quota 429s are not retried and start the bounded cooldown).
 - Grounded AI settings (`.env.example`, Phase 5):
   `AI_WORKER_POLL_INTERVAL_SECONDS=0.25`, `AI_WORKER_LEASE_SECONDS=30`,
   `AI_WORKER_RETRY_SECONDS=2`, `AI_WORKER_MAX_ATTEMPTS=3`,
   `ASK_RATE_LIMIT_REQUESTS=10`, `ASK_RATE_LIMIT_WINDOW_SECONDS=60`,
-  `ASK_MAX_QUESTION_LENGTH=500`. With `GEMINI_API_KEY` empty, `ai-worker` and
-  Ask persist/return labelled deterministic fallbacks; a real key is required
-  for live Gemini output.
+  `ASK_MAX_QUESTION_LENGTH=500`. With `GEMINI_API_KEY` empty, exhausted/cooldown
+  active, or provider failure, `ai-worker` and Ask persist/return labelled
+  deterministic fallbacks; a real key with remaining quota is required for live
+  Gemini output.
 - Tests use a separate PostgreSQL database (`krikbuzz_test` on port 55432) and
   Redis database 15; the test suite creates the database, runs Alembic migrations
   and truncates/flushes state between tests (including `ai_jobs`,
@@ -1142,15 +1191,41 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
   development database data. WebSocket tests run a real Uvicorn server on an
   ephemeral localhost port with the `websockets` client.
 
-## 18. Verification summary (through Phase 5, measured 2026-12-23)
+## 18. Verification summary (final submission verification 2026-12-26; earlier phases retained)
 
-- Backend suite: **277 passed** against real PostgreSQL 16 and Redis 7 (203
-  existing through Phase 4 + **74 new collected Phase 5 tests** across grounding,
-  scripted-provider/API/worker and a live WebSocket commentary/summary test);
-  Ruff check clean, Ruff format clean for 95 files, mypy clean in **66 source
-  files**.
-- Frontend: typecheck/lint clean; **71 passed** in **11 files**; production build
-  succeeds (146 modules).
+- **Final submission verification (measured 2026-12-26):** backend suite
+  **326 passed** (`pytest -q`, 34 third-party deprecation warnings, 286.36 s)
+  against real PostgreSQL 16 and Redis 7; Ruff check clean, Ruff format clean
+  for **90 files**, mypy clean in **66 source files**. Frontend typecheck/lint
+  clean; **71 passed** in **11 files**; production build succeeds (146 modules).
+  All seven Docker containers healthy; `/api/health` via Nginx →
+  `{"status":"ok"}`; `/api/health/ready` → database/redis `ok`; live end-to-end
+  verification script through Nginx **53/53 checks passed** (auth/roles, simulate,
+  match/balls/scorecard/stats, WebSocket live ball + commentary, reconnect
+  replay + new live ball, close codes, prediction submit/duplicate/settle points
+  and public leaderboard, chat validation and fail-closed quota path, Ask
+  supported/refusal/bounds, commentary/summaries labels, logout revocation).
+  Live chat evidence: one upstream Gemini 429 logged as daily quota exhausted
+  (`pausing requests for 11295s`), first POST `503` fixed detail, second POST
+  cooldown-skipped with no upstream call and same `503`, zero chat rows/outbox
+  chat events; smoke script exited `1` with daily-quota provider error. Local DB
+  held 6 real persisted `provider="gemini"` commentary rows
+  (`gemini-3.6-flash`, 24 and 26 Dec 2026) before exhaustion. Full report:
+  `docs/FINAL_SUBMISSION_VERIFICATION.md`.
+- **Honest current limitations (2026-12-26):** live accepted/rejected Gemini chat
+  verdicts could not be verified while Free Tier daily quota (20 RPD) is
+  exhausted; quota-aware parser/retry/cooldown and accepted/rejected/`503` paths
+  are covered by mocked-transport tests. Cooldown state is process-local (max 64
+  entries, default 60 s, capped 24 h, separate per process, reset on restart).
+  Real Gemini summaries and Ask answers were not observed before exhaustion.
+  Phases 6–8 (including production deployment independent of the developer's
+  machine, HTTPS/WSS and managed infrastructure) are **not implemented**; the
+  stack currently runs locally via Docker Compose only.
+- **Retained Phase 5 verification (measured 2026-12-23):** backend suite
+  **277 passed** against real PostgreSQL 16 and Redis 7 (203 existing through
+  Phase 4 + 74 Phase 5 tests); Ruff check clean, Ruff format clean for 95 files,
+  mypy clean in 66 source files; frontend **71 passed** in **11 files**;
+  production build succeeds (146 modules).
 - 50-client load probe against the rebuilt Docker stack through Nginx (60 s
   window, 2026-12-23): 50/50 connected and ready, 25 persisted deliveries
   (`seq 13741..13765`), 1,300 ball frames, 1,518 lifecycle/non-ball frames;
@@ -1170,11 +1245,11 @@ step would use an HttpOnly cookie/BFF while keeping the contract response.
   replay after reconnect, browser reconnect `Reconnecting` → `Live` without
   gaps; see `docs/PHASE31_TEST_REPORT.md` and
   `docs/PHASE4_FINAL_VERIFICATION.md`.
-- Honest limitations: real-key Gemini calls for grounded commentary, summaries
-  and Ask (and moderation smoke) were not executed on this machine (no key
-  available); live AI output was labelled deterministic fallback only, and
-  provider error/validation paths are covered by mocked-transport tests. AI
-  outbox frames are live-only and recovered via REST; worker/provider latency
-  under a real key is not benchmarked; Ask is stateless and limited to fixed
-  grounded intents. See `IMPLEMENTATION_STATUS.md` and
-  `docs/PHASE5_FINAL_VERIFICATION.md`.
+- Retained Phase 5 honest limitations: at Phase 5 verification time (2026-12-23)
+  no Gemini key was available, so live AI output was labelled deterministic
+  fallback only; provider error/validation paths are covered by
+  mocked-transport tests. AI outbox frames are live-only and recovered via REST;
+  worker/provider latency under a real key is not benchmarked; Ask is stateless
+  and limited to fixed grounded intents. Current 2026-12-26 key/quota status and
+  final submission blockers are recorded at the top of this section and in
+  `IMPLEMENTATION_STATUS.md` and `docs/FINAL_SUBMISSION_VERIFICATION.md`.

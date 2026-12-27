@@ -4,9 +4,9 @@ import { BallIcon, CheckIcon } from "../components/ui/icons";
 import { Logo } from "../components/ui/Logo";
 
 const HIGHLIGHTS = [
-  "Ball-by-ball scoring from a real cricket engine",
-  "Predictions and a leaderboard that settle every over",
-  "AI commentary grounded in persisted match facts",
+  "Live scores and ball-by-ball updates",
+  "Over predictions and a fan leaderboard",
+  "Moderated fan chat and Ask the Match",
 ];
 
 export function AuthLayout() {
@@ -18,7 +18,7 @@ export function AuthLayout() {
           to="/"
           className="rounded-lg px-3 py-2 text-sm font-medium text-slate-400 transition-colors hover:bg-white/[0.04] hover:text-white"
         >
-          ← Back to match centre
+          ← Back to home
         </Link>
       </header>
 
@@ -26,7 +26,7 @@ export function AuthLayout() {
         id="main-content"
         className="flex flex-1 items-center justify-center px-4 py-6 sm:px-6 lg:px-8"
       >
-        <div className="grid w-full max-w-5xl overflow-hidden rounded-3xl border border-white/[0.08] bg-ink-900/70 shadow-[0_40px_100px_-40px_rgba(0,0,0,0.9)] backdrop-blur lg:grid-cols-[1.02fr_0.98fr]">
+        <div className="grid w-full max-w-5xl grid-cols-1 overflow-hidden rounded-3xl border border-white/[0.08] bg-ink-900/70 shadow-[0_40px_100px_-40px_rgba(0,0,0,0.9)] backdrop-blur lg:grid-cols-[minmax(0,1.02fr)_minmax(0,0.98fr)]">
           <section className="p-6 sm:p-10">
             <Outlet />
           </section>
@@ -36,15 +36,11 @@ export function AuthLayout() {
               className="stadium-grid pointer-events-none absolute inset-0 opacity-80"
               aria-hidden="true"
             />
-            <div
-              className="pointer-events-none absolute -right-24 -top-24 size-72 rounded-full bg-buzz-400/15 blur-3xl"
-              aria-hidden="true"
-            />
 
             <div className="relative">
               <span className="inline-flex items-center gap-2 rounded-full border border-buzz-400/25 bg-buzz-400/10 px-3 py-1 text-[10px] font-bold uppercase tracking-[0.2em] text-buzz-300">
                 <BallIcon className="size-3.5" />
-                Match centre access
+                Your match day
               </span>
               <h2 className="mt-6 font-display text-5xl font-extrabold uppercase leading-[0.92] tracking-tight text-white">
                 The game,
@@ -52,8 +48,8 @@ export function AuthLayout() {
                 <span className="text-buzz-400">as it happens.</span>
               </h2>
               <p className="mt-4 max-w-sm text-sm leading-relaxed text-slate-400">
-                One account takes you from the toss to the final ball:
-                scorecards, fan calls and grounded AI answers.
+                One account takes you from the first ball to the final over:
+                scores, fan calls and match-day conversation.
               </p>
             </div>
 
@@ -71,8 +67,8 @@ export function AuthLayout() {
                     <stop offset="100%" stopColor="#0b1524" />
                   </linearGradient>
                   <linearGradient id="trail" x1="0" y1="0" x2="1" y2="0">
-                    <stop offset="0%" stopColor="#c6f53c" stopOpacity="0" />
-                    <stop offset="100%" stopColor="#c6f53c" />
+                    <stop offset="0%" stopColor="#3ad58f" stopOpacity="0" />
+                    <stop offset="100%" stopColor="#3ad58f" />
                   </linearGradient>
                 </defs>
                 <ellipse
@@ -99,7 +95,7 @@ export function AuthLayout() {
                   height="136"
                   rx="4"
                   fill="url(#pitch)"
-                  stroke="rgba(198,245,60,0.28)"
+                  stroke="rgba(58,213,143,0.3)"
                 />
                 <line
                   x1="154"
@@ -124,8 +120,8 @@ export function AuthLayout() {
                   strokeWidth="2"
                   strokeDasharray="3 5"
                 />
-                <circle cx="168" cy="58" r="22" fill="rgba(198,245,60,0.14)" />
-                <circle cx="168" cy="58" r="9" fill="#c6f53c" />
+                <circle cx="168" cy="58" r="22" fill="rgba(58,213,143,0.14)" />
+                <circle cx="168" cy="58" r="9" fill="#3ad58f" />
                 <path
                   d="M164 54c3 2.5 3 5.5 0 8"
                   fill="none"
@@ -153,7 +149,7 @@ export function AuthLayout() {
       </main>
 
       <footer className="px-4 pb-5 text-center text-xs text-slate-600">
-        Simulated T20 match centre · Krikbuzz Live
+        Krikbuzz Live · Live cricket, as it happens.
       </footer>
     </div>
   );

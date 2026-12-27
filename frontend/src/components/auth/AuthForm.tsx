@@ -6,7 +6,7 @@ import { ApiError } from "../../services/api";
 import { authApi } from "../../services/auth";
 import { useAuthStore } from "../../store/authStore";
 import { Button } from "../ui/Button";
-import { AlertIcon, ArrowRightIcon, LockIcon } from "../ui/icons";
+import { AlertIcon, ArrowRightIcon } from "../ui/icons";
 import { Input, PasswordField } from "../ui/Input";
 
 type Mode = "login" | "signup";
@@ -255,12 +255,9 @@ export function AuthForm({ mode }: { mode: Mode }) {
         </Link>
       </p>
 
-      <p className="mt-5 flex items-start justify-center gap-1.5 text-center text-xs leading-relaxed text-slate-500">
-        <LockIcon className="mt-0.5 size-3.5 shrink-0" />
-        <span>
-          Passwords are hashed with Argon2id. Every new account starts with fan
-          access.
-        </span>
+      <p className="mt-5 text-center text-xs leading-relaxed text-slate-500">
+        Free to join. Your fan profile works across predictions, chat and the
+        leaderboard.
       </p>
     </div>
   );

@@ -1,7 +1,9 @@
 import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAuthStore } from "../store/authStore";
+import { makeDetail } from "./liveFixtures";
 import { jsonResponse, renderApp } from "./renderApp";
 
 const FAN = {
@@ -123,5 +125,84 @@ describe("Admin console protection", () => {
     expect(
       screen.getByRole("button", { name: /try again/i }),
     ).toBeInTheDocument();
+  });
+
+  it("triggers the real simulator action for a verified administrator", async () => {
+    useAuthStore.setState({ token: "admin-token", user: ADMIN });
+    const user = userEvent.setup();
+    let simulateInit: RequestInit | undefined;
+    const fetchSpy = mockApi({
+      "/api/auth/me": () => jsonResponse(ADMIN),
+      "/api/admin/overview": () =>
+        jsonResponse({
+          users: { total: 7, fans: 6, admins: 1 },
+          environment: "development",
+          server_time_utc: "2026-12-21T11:30:00Z",
+        }),
+      "/api/matches/demo/simulate": (init) => {
+        simulateInit = init;
+        return jsonResponse({
+          match_id: "demo",
+          deliveries: 5,
+          last_seq: 12,
+          match: makeDetail({ last_seq: 12 }),
+        });
+      },
+    });
+
+    renderApp({ route: "/admin" });
+    await screen.findByText("Total accounts");
+
+    const simulateCallBefore = fetchSpy.mock.calls.some(([input]) =>
+      String(input).endsWith("/simulate"),
+    );
+    expect(simulateCallBefore).toBe(false);
+
+    await user.selectOptions(screen.getByLabelText("Deliveries"), "5");
+    await user.click(
+      screen.getByRole("button", { name: /simulate deliveries/i }),
+    );
+
+    expect(
+      await screen.findByText(
+        /Simulated 5 deliveries for demo\. Latest sequence: 12\./,
+      ),
+    ).toBeInTheDocument();
+    expect(simulateInit?.method).toBe("POST");
+    expect(JSON.parse(String(simulateInit?.body))).toEqual({ count: 5 });
+    const headers = new Headers(simulateInit?.headers);
+    expect(headers.get("Authorization")).toBe("Bearer admin-token");
+    expect(
+      fetchSpy.mock.calls.some(([input]) =>
+        String(input).endsWith("/api/matches/demo/simulate"),
+      ),
+    ).toBe(true);
+  });
+
+  it("surfaces a simulator failure without inventing success", async () => {
+    useAuthStore.setState({ token: "admin-token", user: ADMIN });
+    const user = userEvent.setup();
+    mockApi({
+      "/api/auth/me": () => jsonResponse(ADMIN),
+      "/api/admin/overview": () =>
+        jsonResponse({
+          users: { total: 7, fans: 6, admins: 1 },
+          environment: "development",
+          server_time_utc: "2026-12-21T11:30:00Z",
+        }),
+      "/api/matches/demo/simulate": () =>
+        jsonResponse({ detail: "Match is not live" }, 409),
+    });
+
+    renderApp({ route: "/admin" });
+    await screen.findByText("Total accounts");
+    await user.click(
+      screen.getByRole("button", { name: /simulate deliveries/i }),
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Match is not live",
+    );
+    expect(screen.queryByText(/Simulated .* deliveries/)).toBeNull();
   });
 });

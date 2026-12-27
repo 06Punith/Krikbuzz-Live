@@ -35,8 +35,7 @@ export function InningsSummaryPanel({
         Three talking points
       </h2>
       <p className="mt-2 text-xs leading-relaxed text-slate-400">
-        Each completed innings gets three grounded highlights persisted from
-        real scorecard facts.
+        Three key highlights from every completed innings.
       </p>
 
       {loading && items.length === 0 ? (
@@ -107,7 +106,7 @@ export function InningsSummaryPanel({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs font-bold uppercase tracking-[0.14em] text-buzz-300">
-                    Innings {item.innings_number} · Cycle {item.cycle_number}
+                    Innings {item.innings_number}
                   </p>
                   <Badge
                     tone={

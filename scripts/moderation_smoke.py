@@ -3,7 +3,7 @@
 
 Usage (from the repository root):
     $env:GEMINI_API_KEY = "<your Gemini API key>"
-    # Optional: $env:GEMINI_MODEL = "gemini-2.0-flash"
+    # Optional: $env:GEMINI_MODEL = "gemini-3.6-flash"
     python scripts/moderation_smoke.py
 
 The script loads the same configuration as the API (environment first, then the

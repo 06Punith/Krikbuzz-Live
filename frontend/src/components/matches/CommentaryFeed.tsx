@@ -39,7 +39,7 @@ export function CommentaryFeed({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <p className="text-[11px] font-bold uppercase tracking-[0.22em] text-buzz-400">
-            Grounded AI
+            Commentary
           </p>
           <h2 className="mt-1 flex items-center gap-2 font-display text-2xl font-extrabold uppercase leading-none tracking-wide text-white">
             <MicrophoneIcon className="size-5 text-buzz-400" />
@@ -53,8 +53,8 @@ export function CommentaryFeed({
         )}
       </div>
       <p className="mt-2 text-xs leading-relaxed text-slate-400">
-        Written from persisted delivery facts after each ball. Output the model
-        did not generate is clearly labelled as a deterministic fallback.
+        Match updates after every ball. Any line not written by the AI model is
+        clearly labelled as fallback commentary.
       </p>
 
       {loading && items.length === 0 ? (
@@ -94,8 +94,7 @@ export function CommentaryFeed({
             No commentary yet
           </p>
           <p className="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-slate-400">
-            Grounded commentary appears here as soon as a persisted delivery has
-            been processed by the AI worker.
+            Commentary appears here as soon as the next ball is bowled.
           </p>
         </div>
       ) : (
@@ -118,7 +117,7 @@ export function CommentaryFeed({
 
           <ol
             className="mt-4 max-h-[28rem] space-y-2.5 overflow-y-auto pr-1"
-            aria-label="Grounded ball-by-ball commentary"
+            aria-label="Ball-by-ball commentary"
           >
             {ordered.map((item) => (
               <li
@@ -135,7 +134,7 @@ export function CommentaryFeed({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-mono text-[11px] font-semibold text-buzz-300">
-                    Over {item.over_number}.{item.delivery_in_over} · #{item.seq}
+                    Over {item.over_number}.{item.delivery_in_over}
                   </span>
                   <Badge tone={providerTone(item)}>
                     {groundedProviderLabel(item)}

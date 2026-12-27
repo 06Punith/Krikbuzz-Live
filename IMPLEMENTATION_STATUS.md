@@ -1,12 +1,20 @@
 # Krikbuzz Live — Implementation Status
 
-Last updated: **2026-12-23**
-Current phase: **Phase 5 complete; final verification documented (Phase 5
-committed and pushed on `main`; Phase 6 not started)**
+Last updated: **2026-12-26**
+Current phase: **Phases 0–5 complete; final submission verification sprint
+complete in the working tree (not committed or pushed pending developer
+approval; latest pushed commit `f934ef0`; Phase 6–8 not started)**
 Repository branch: `main` (Phase 1 pushed at `f883598`; Phase 2 pushed at
 `2f6394e`; Phase 3 pushed at `26e8dc2`; Phase 3.1 pushed at `523afab`; Phase 4
-implementation pushed at `34f2da2`; Phase 4 final verification and Phase 5 are
-in subsequent commits on `main`; see `git log`).
+implementation pushed at `34f2da2`; Phase 4 final verification pushed at
+`456ae51`; Phase 5 pushed at `f934ef0`; current quota-aware moderation handling
+and submission docs are uncommitted working-tree changes).
+**Submission readiness (honest):** READY for local/offline evaluator demo and
+repository handoff; **NOT READY for public/production submission** until Phase 8
+production deployment exists and live Gemini accepted/rejected moderation
+verdicts can be re-verified after the Free Tier daily quota resets (or with a
+key/project that has remaining quota). See the final submission verification
+section below and `docs/FINAL_SUBMISSION_VERIFICATION.md`.
 
 This file is the honest source of truth for what is implemented, how it was
 verified, and what is still missing. Nothing in later phases is started before
@@ -22,7 +30,7 @@ the developer explicitly approves it.
 | **3** | Transactional outbox publisher worker, Redis Pub/Sub fan-out, WebSocket hub with subscribe → buffer → replay → drain → live ordering and client de-duplication, outbox/worker idempotency tests | **Complete** |
 | **3.1** | Realtime hardening: React live match centre (`useLiveMatch`, `useMatchWebSocket`, `useBallReplay`, scoreboard/feed components), bounded initial sync, reconnect with exponential backoff + jitter, sequence-gap detection and REST replay recovery, `stream_ready` marker, authoritative `innings_state`, Redis interruption recovery verification, 50-client load/latency probe | **Complete** |
 | **4** | Over predictions (one lock per fan per over, next-upcoming-over enforcement, shared match row lock), exactly-once over settlement (exact 10 / adjacent 3 / otherwise 0, extras included, terminal partial over), live leaderboard API + UI, realtime leaderboard refresh, persistent moderated fan chat (real Gemini provider, fail-closed), Redis atomic sliding-window chat limiter, realtime chat events through existing outbox | **Complete — implementation at `34f2da2`; final verification in `docs/PHASE4_FINAL_VERIFICATION.md`** |
-| **5** | Grounded AI commentary + Ask the Match + innings summaries with deterministic labelled fallbacks, async AI workers (chat moderation was delivered in Phase 4) | **Complete — implementation and final verification in `docs/PHASE5_FINAL_VERIFICATION.md`; real-key Gemini calls remain unverified without a key** |
+| **5** | Grounded AI commentary + Ask the Match + innings summaries with deterministic labelled fallbacks, async AI workers (chat moderation was delivered in Phase 4) | **Complete — Phase 5 verification in `docs/PHASE5_FINAL_VERIFICATION.md`; 26 Dec 2026: real `gemini-3.6-flash` commentary persisted (6 rows); live chat accepted/rejected verdicts currently blocked by Free Tier daily quota exhaustion (quota-aware fail-closed handling added, mocked-transport coverage)** |
 | **6** | PWA install/service worker, Web Push (VAPID), voice input and remaining competition bonus UX | **Not started — needs approval** |
 | **7** | Verification hardening: replay-race tests, restart recovery tests, `websocket_load_test.py` / scaling checks, accessibility and security review, performance measurements (only real measured results recorded) | **Not started — needs approval** |
 | **8** | Production deployment independent of the developer's machine, HTTPS/WSS, managed/persistent PostgreSQL + Redis, external AI secret management, final submission docs | **Not started — needs approval** |
@@ -30,8 +38,9 @@ the developer explicitly approves it.
 > **Gate:** Phase 4 began only after the developer explicitly approved it after
 > reviewing the Phase 3.1 report. Phase 5 began only after explicit developer
 > approval following the Phase 4 report, and its implementation and final
-> verification are now documented. Phase 6 work does not begin until the
-> developer explicitly approves it.
+> verification are now documented. The 26 Dec 2026 submission-readiness sprint
+> fixed and verified existing Phases 0–5 scope only. Phase 6 work does not begin
+> until the developer explicitly approves it; Phase 7–8 remain unstarted.
 
 ## Phase 0 — verified foundation
 
@@ -1444,12 +1453,16 @@ and Redis 7 DB 15 (port 56379); no mocked database. Full live details:
 
 ### Phase 5 known limitations (honest notes)
 
-- **Real Gemini grounded-AI verification unrun:** live commentary, summaries
-  and Ask answers were only observed through the labelled deterministic
-  fallback path. A real `GEMINI_API_KEY` is required to verify live Gemini
-  generation and the `AI · Gemini` UI label on real AI output. Real provider
-  timeout/malformed-output/prompt-injection behaviour is covered only by
-  mocked-transport tests.
+- **Real Gemini grounded-AI verification at Phase 5 time (2026-12-23) was
+  unrun:** live commentary, summaries and Ask answers were only observed through
+  the labelled deterministic fallback path because no key was configured then.
+  **Superseded in part on 24–26 Dec 2026:** a real key was configured and 6 real
+  `gemini-3.6-flash` commentary rows persisted (`provider="gemini"`,
+  `is_fallback=false`); live chat accepted/rejected verdicts remain blocked by
+  daily quota exhaustion on 26 Dec 2026 and real Gemini summaries/Ask answers
+  were not observed before exhaustion. Timeout/malformed-output/prompt-injection
+  and moderation verdict paths are covered only by mocked-transport tests; see
+  the final submission verification section below.
 - **Worker latency/backlog:** AI work is async; settlement of new balls was
   observed around 2–3 s locally with no key, and provider latency under a real
   key is not benchmarked. Migration `0004_grounded_ai` backfills pending jobs
@@ -1474,11 +1487,204 @@ and Redis 7 DB 15 (port 56379); no mocked database. Full live details:
   `krikbuzz_test` database and Redis DB 15. Phase 1–4 limitations remain as
   documented in their sections.
 
-## Next move — Phase 6 approval required
+### Fan chat moderation incident (2026-12-24)
+
+- **Observed failure:** `POST /api/matches/demo/chat` returned `503` with
+  `"Chat moderation is temporarily unavailable. Please try again later."`.
+  Backend logs showed `Chat moderation unavailable for match demo
+  (ModerationProviderError)`.
+- **Root cause 1 — missing credential:** the root `.env` and host environment
+  had no `GEMINI_API_KEY`; the running backend container received
+  `GEMINI_API_KEY` with length `0` (and `AI_PROVIDER=gemini`). The client
+  fails closed before making a network call when the key is empty.
+- **Root cause 2 — retired default model:** the configured default
+  `gemini-2.0-flash` was shut down by Google on **June 1, 2026** (Google
+  Gemini deprecation schedule), so it would fail even after supplying a key.
+- **Changes:** default `GEMINI_MODEL` updated to `gemini-3.6-flash` (Google's
+  recommended replacement, free tier, structured outputs supported) in
+  `config.py`, both Gemini providers, `gemini_client.py`, `docker-compose.yml`,
+  `.env.example`, `README.md` and the smoke-script comment. Removed the
+  deprecated `temperature` field from Gemini request bodies (ignored on Gemini
+  3.6 Flash and newer); strict prompt + structured schema remain. Fail-closed
+  moderation behaviour is unchanged.
+- **Verification:** `ruff check` clean; `ruff format --check` 95 files already
+  formatted; `mypy app` clean; full backend suite **277 passed** (including
+  `test_moderation.py`, `test_chat.py`, `test_ai_provider.py`, `test_ai_api.py`
+  and `test_ws_delivers_chat_and_leaderboard_and_replays_balls_only`, which
+  cover accepted message persistence + atomic `chat` outbox + WebSocket
+  broadcast, `422` rejection with no persistence, and provider/missing-key
+  `503` fail-closed paths); frontend tests **71 passed**, lint/typecheck clean.
+  Rebuilt and recreated only `backend` and `ai-worker`; all seven Compose
+  services healthy; `GET /api/health` via Nginx `200 {"status":"ok"}`;
+  container now reports `GEMINI_MODEL=gemini-3.6-flash`, key unset/length 0.
+  Live authenticated chat POST through Nginx still returned the documented
+  fail-closed `503` with the exact detail message; `chat_messages` and
+  `outbox_events(event_type=chat)` counts for `demo` were unchanged (`0`
+  before/after).
+- **Follow-up (24–26 Dec 2026):** the existing `GEMINI_API_KEY` line in the
+  untracked root `.env` was restored (value never printed or committed), the
+  stack was rebuilt with `GEMINI_MODEL=gemini-3.6-flash`, and real Gemini calls
+  then reached Google. Grounded AI persisted **6 real `gemini-3.6-flash`
+  commentary rows** on 24 and 26 Dec 2026 before Google returned HTTP `429`
+  daily-quota exhaustion (Free Tier 20 requests/day, `QuotaFailure` quotaId
+  `GenerateRequestsPerDayPerProjectPerModel-FreeTier`, `quotaValue=20`). Live
+  accepted/rejected moderation verdicts therefore could not be re-verified on
+  26 Dec 2026; quota-aware handling and its verification are recorded below.
+
+## Final submission verification sprint — 2026-12-26 (working tree, uncommitted)
+
+Full report: [`docs/FINAL_SUBMISSION_VERIFICATION.md`](docs/FINAL_SUBMISSION_VERIFICATION.md).
+Evaluator script and failure backups: [`DEMO_GUIDE.md`](DEMO_GUIDE.md).
+
+### Fixes implemented
+
+- **Quota-aware Gemini error handling** in `backend/app/ai/gemini_client.py`:
+  - safely parses error JSON; missing/malformed/non-JSON bodies never crash;
+  - detects confirmed daily (RPD) quota exhaustion from structured
+    `QuotaFailure` fields (`quotaMetric`, `quotaId`, `description`) using
+    `per-day`/`daily` matching, separating it from temporary RPM/TPM 429s;
+  - parses `RetryInfo.retryDelay` (for example `"5878s"`), ignores
+    negative/zero/non-finite/malformed values;
+  - on confirmed daily exhaustion raises `GeminiDailyQuotaExhaustedError`
+    immediately with **no retry**, and starts a bounded process-local cooldown
+    (`OrderedDict`, max 64 entries, keyed by `(base_url, model, sha256(api_key))`;
+    delay from `RetryInfo` capped at 24 h, default 60 s when absent/unparseable);
+  - later calls during cooldown skip the upstream call, log only a safe message
+    and raise the same error; cooldown is shared by providers using the same
+    client configuration in a process (`backend` and `ai-worker` are separate
+    processes and reset on restart);
+  - temporary 429 (RPM/TPM or unparseable JSON) and transport/timeout/HTTP
+    500/502/503/504 failures preserve bounded retries/backoff;
+  - fail-closed moderation chain unchanged: `GeminiClientError` →
+    `ModerationProviderError` → fixed HTTP `503` detail
+    `"Chat moderation is temporarily unavailable. Please try again later."`,
+    no chat row/outbox event, no broadcast. Grounded AI catches the same client
+    error and settles labelled deterministic fallback.
+- **Default model/key config:** `gemini-3.6-flash` default across settings,
+  providers, Compose and `.env.example`; deprecated `temperature` omitted;
+  root `.env` key restored in place without exposing it; shared
+  `x-backend-env` wiring confirmed for backend and ai-worker.
+- **Tests added:** parser extraction/all fields/malformed shapes/RetryInfo
+  variants, daily RPD no-retry + RetryInfo cooldown + shared cooldown across
+  instances, default/malformed RetryInfo cooldown, 24 h cap, RPM/TPM retry,
+  temporary 429 exhaustion without cooldown, ordinary 500/503/malformed error
+  bodies retry, grounded provider daily-quota fallback/cooldown, and real
+  provider mocked integration in chat (fixed `503` twice with one upstream call
+  and no chat row/outbox). Autouse test fixture resets cooldowns for isolation.
+
+### Exact verification results
+
+- **Backend tests:** `pytest -q` → **326 passed, 34 warnings in 286.36 s**
+  (warnings are third-party `websockets`/`uvicorn` deprecations).
+- **Backend static checks:** `ruff check app tests` → all checks passed;
+  `ruff format --check app tests` → **90 files already formatted**;
+  `mypy app` → success, no issues in **66 source files**.
+- **Focused quota/chat runs:** `tests/test_moderation.py tests/test_ai_provider.py`
+  → **119 passed in 55.44 s**; `tests/test_chat.py` → **10 passed in 13.34 s**.
+- **Frontend:** `npm run typecheck` clean; `npm run lint` clean; `npm test` →
+  **71 passed (71) across 11 test files** in 17.56 s (Vitest 5.1.2);
+  `npm run build` succeeded (146 modules; Vite 6.4.6 production bundle).
+- **Docker:** rebuilt `backend`, `simulator`, `outbox`, `ai-worker` (all share
+  `Dockerfile.backend`; frontend unchanged); all **seven** services (`ai-worker`,
+  `backend`, `db`, `frontend`, `outbox`, `redis`, `simulator`) healthy.
+  `GET /api/health` via Nginx → `200 {"status":"ok"}`;
+  `GET /api/health/ready` → `{"status":"ok","checks":{"database":"ok","redis":"ok"}}`.
+  Container env confirmed key configured, `GEMINI_MODEL=gemini-3.6-flash`,
+  `GEMINI_MAX_RETRIES=2` (no key value printed).
+- **Live end-to-end verification through Nginx:** **53/53 checks passed**:
+  health/readiness/SPA CSP/SPA fallback/Nginx `/healthz`; signup (fan role
+  forced, 409 duplicate), login (401 bad, 200 fan), `/auth/me`, fan 403 admin
+  overview, unauth 401, invalid token 401, admin login + live overview, fan
+  403/unauth 401 simulate, admin simulate `seq 20554 -> 20555`; match list/detail
+  `last_seq`, ball history ascending, scorecard/stats; WS handshake ready,
+  live ball frame with score state, live labelled commentary frame, reconnect
+  replay without gaps + transition to new live ball (seq 20558), close codes
+  `4400` (invalid matchId/since) and `4404` (unknown match); prediction invalid
+  bucket 422, submit open over 14, duplicate 409, settlement at over completion
+  with `points=3`, `actual_bucket=6-10` matching adjacent rule, public
+  leaderboard persisted fan entry and current_user; chat unauth 401,
+  whitespace 422, live fail-closed path (below); commentary history 5 rows
+  ascending labelled, summaries 3 rows each with 3 highlights, unknown match
+  404/limit 0 422; Ask unauth 401/empty 422, supported score intent 200 grounded
+  labelled fallback, unsupported fixed refusal, unknown match 404; logout 204
+  and revoked token 401 on protected endpoints.
+- **Live Redis interruption drill through Nginx:** **9/9 checks passed** —
+  readiness 503 while `redis` stopped; authenticated chat and Ask failed closed
+  `503` with `"Authentication service is temporarily unavailable."` (token
+  revocation check fails closed before handlers); WebSocket attempt closed
+  `1011`; after `docker compose start redis`, readiness returned 200
+  (database/redis ok), chat reached the limiter and returned the fixed
+  moderation-quota `503`, and a fresh WebSocket completed `stream_ready` and
+  received live ball seq `20848`; all seven services healthy again afterward,
+  chat rows 0, 0 unpublished outbox events.
+- **Live Fan Chat (real configured key, quota exhausted):** first authenticated
+  POST through Nginx produced **one** upstream Gemini request (HTTP 429), backend
+  logged `Gemini moderation daily quota exhausted (HTTP 429); pausing requests
+  for 11295s`, and returned `503` with exact fixed detail; second POST logged
+  `Gemini moderation provider skipped request during daily quota cooldown`, made
+  **no** upstream call, returned the same `503`. `chat_messages` stayed `0`, no
+  `chat` outbox events, chat history count `0 -> 0`. `scripts/moderation_smoke.py`
+  against the real key exited `1` with `normal_cricket_discussion: provider
+  error: Gemini moderation provider daily quota exhausted (HTTP 429).` (one
+  call, no retry, no secret output). `ai-worker` likewise skipped upstream
+  during its own cooldown and settled labelled fallbacks for continuing balls.
+- **Real Gemini grounded-AI evidence:** snapshot at ~04:52 UTC on 2026-12-26:
+  `ai_commentary` had **6 `provider='gemini'` rows** (`model=gemini-3.6-flash`,
+  `is_fallback=false`, seq 20204, 20207, 20400, 20401, 20405, 20410; created
+  24 Dec and 26 Dec 2026) and 20,473 `provider='fallback'` rows; all
+  `innings_summaries` rows were labelled fallback with exactly three highlights;
+  `ai_jobs` had 0 pending/non-completed jobs; `outbox_events` had 41,734 rows,
+  **0 unpublished**, 0 `chat` events. Counts keep growing with the simulator.
+- **Live accepted/rejected Gemini verdicts:** **not verified** on 2026-12-26
+  because the Free Tier daily quota is exhausted; covered only by
+  mocked-transport/integration tests in this sprint. Do not claim live verdict
+  verification until retested after quota reset.
+- **Security/repository checks:** 204 working-tree files (202 tracked plus the 2
+  new docs) scanned for Google API keys, private key blocks, OpenAI/GitHub
+  tokens, non-empty `VAPID_PRIVATE_KEY`/`GEMINI_API_KEY` assignments and tracked
+  `.env` files → **no real secrets** (an earlier tracked-file scan found only 5
+  placeholder/instruction matches in docs/script, verified non-key);
+  `.env` ignored by `.gitignore` and excluded by `.dockerignore`; tracked env
+  file is only `.env.example`; `frontend/dist`, caches, `.venv`, `node_modules`
+  ignored; `git diff --check` clean; no deletions or important data removed;
+  latest pushed commit remains `f934ef0`; current changes uncommitted/unpushed
+  (14 modified files plus new `DEMO_GUIDE.md` and
+  `docs/FINAL_SUBMISSION_VERIFICATION.md`).
+
+### Verdict and remaining blockers
+
+- **READY for local/offline evaluator demo and repository handoff:** all Phases
+  0–5 features were exercised against real FastAPI/PostgreSQL/Redis/Docker data;
+  chat fails closed correctly when Gemini is unavailable/quota-exhausted and
+  grounded AI uses clearly labelled deterministic fallback; 326 backend + 71
+  frontend tests, static checks, build, Docker health and 53/53 live checks pass.
+- **NOT READY for public/production submission yet:**
+  1. **Phase 8 production deployment is not implemented** — the app runs only on
+     the developer's machine via local Docker Compose over HTTP; HTTPS/WSS,
+     managed PostgreSQL/Redis, external secret management and a public URL do
+     not exist yet.
+  2. **Live Gemini accepted/rejected chat verdicts are unverified right now**
+     due Free Tier daily quota exhaustion (20 RPD; observed `RetryInfo` ≈11295 s
+     at 04:51 UTC / ≈13:30 IST on 26 Dec 2026). After reset (or with a
+     key/project with quota), rerun `scripts/moderation_smoke.py` and one benign
+     + one abusive signed-in chat POST; never bypass moderation.
+  3. **Current fixes/docs are uncommitted and unpushed** pending explicit
+     developer approval; the latest pushed commit lacks the 26 Dec quota-aware
+     handling and docs.
+- Suggested next steps after developer approval: review diff, commit and push,
+  retest live moderation after quota reset, then approve/start Phase 8 (and any
+  required Phase 6–7 scope) before calling the competition submission fully
+  production-ready.
+
+## Next move — developer approval required
 
 Phase 6 scope (not started): PWA install/service worker, Web Push (VAPID),
-voice input and remaining competition bonus UX. No Phase 6 code or models
-exist yet. Real-key Gemini verification for moderation and grounded AI also
-remains pending a developer-supplied key.
+voice input and remaining competition bonus UX. Phase 7 (hardening/review) and
+Phase 8 (production deployment independent of the developer's machine, final
+submission) are also not started. The immediate local next steps pending
+developer approval are: review/approve committing and pushing the working-tree
+fixes/docs, and retest real Gemini moderation after the daily quota resets (or
+with a key/project that has remaining quota).
 
-**Awaiting explicit developer approval before starting Phase 6.**
+**Awaiting explicit developer approval before starting Phase 6–8, committing,
+or pushing.**

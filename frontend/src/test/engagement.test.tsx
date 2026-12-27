@@ -427,7 +427,7 @@ describe("Prediction panel", () => {
     ).toBeInTheDocument();
     expect(
       within(predictionPanel()).getByTestId("prediction-backend-state"),
-    ).toHaveTextContent("Backend state · Cycle 1 · Innings 1 · Open over 4");
+    ).toHaveTextContent("Cycle 1 · Innings 1 · Open over 4");
     expect(
       within(predictionPanel()).getAllByRole("radio"),
     ).toHaveLength(3);

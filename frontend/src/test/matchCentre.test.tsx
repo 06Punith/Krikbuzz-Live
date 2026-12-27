@@ -1,8 +1,14 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAuthStore } from "../store/authStore";
-import type { BallItem, MatchDetail, MatchScorecard } from "../types/api";
+import type {
+  BallItem,
+  MatchDetail,
+  MatchScorecard,
+  MatchStats,
+} from "../types/api";
 import {
   initialBalls,
   makeBallEvent,
@@ -10,6 +16,7 @@ import {
   makeDetail,
   makeInnings,
   makeScorecard,
+  makeStats,
   streamReady,
 } from "./liveFixtures";
 import { jsonResponse, renderApp } from "./renderApp";
@@ -54,6 +61,7 @@ interface ApiMockOptions {
   matchId?: string;
   detail?: MatchDetail | null | (() => MatchDetail | null);
   scorecard?: MatchScorecard | null | (() => MatchScorecard | null);
+  stats?: MatchStats | null | (() => MatchStats | null);
   balls?: (since: number) => BallItem[] | Promise<BallItem[]>;
 }
 
@@ -68,6 +76,12 @@ function installApi(options: ApiMockOptions = {}) {
       : typeof options.scorecard === "function"
         ? options.scorecard()
         : options.scorecard;
+  const resolveStats = () =>
+    options.stats === undefined
+      ? makeStats()
+      : typeof options.stats === "function"
+        ? options.stats()
+        : options.stats;
   const balls =
     options.balls ??
     ((since: number) => initialBalls().filter((ball) => ball.seq > since));
@@ -97,6 +111,12 @@ function installApi(options: ApiMockOptions = {}) {
         const scorecard = resolveScorecard();
         return scorecard
           ? jsonResponse(scorecard)
+          : jsonResponse({ detail: "No match cycle" }, 404);
+      }
+      if (parsed.pathname === `/api/matches/${matchId}/stats`) {
+        const stats = resolveStats();
+        return stats
+          ? jsonResponse(stats)
           : jsonResponse({ detail: "No match cycle" }, 404);
       }
       return jsonResponse({ detail: "Not found" }, 404);
@@ -203,7 +223,7 @@ describe("Match centre", () => {
     expect(screen.getByText(/0\.3 overs · RR 34\.00/)).toBeInTheDocument();
     expect(screen.getByText("Kabir Singh")).toBeInTheDocument();
     expect(screen.getByText("Ajay Deshpande")).toBeInTheDocument();
-    expect(screen.getByText("Source: live · persisted delivery #3")).toBeInTheDocument();
+    expect(screen.queryByText(/persisted delivery/)).toBeNull();
     const updatedFeed = feedList();
     expect(within(updatedFeed).getAllByRole("listitem")).toHaveLength(3);
     expect(within(updatedFeed).getByText("#3")).toBeInTheDocument();
@@ -548,5 +568,91 @@ describe("Match centre", () => {
       "/",
     );
     expect(FakeWebSocket.instances).toHaveLength(0);
+  });
+
+  it("switches between Overview, Scorecard, Commentary and Stats tabs with real data", async () => {
+    const user = userEvent.setup();
+    const { calls } = installApi();
+    renderApp({ route: "/matches/demo" });
+
+    expect(await screen.findByText(/0\.2 overs · RR 15\.00/)).toBeInTheDocument();
+    const tablist = screen.getByRole("tablist", {
+      name: "Match centre sections",
+    });
+    const overviewTab = within(tablist).getByRole("tab", { name: "Overview" });
+    const scorecardTab = within(tablist).getByRole("tab", { name: "Scorecard" });
+    const commentaryTab = within(tablist).getByRole("tab", { name: "Commentary" });
+    const statsTab = within(tablist).getByRole("tab", { name: "Stats" });
+
+    expect(overviewTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("prediction-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-panel")).toBeInTheDocument();
+    expect(calls).not.toContain("/api/matches/demo/stats");
+
+    await user.click(scorecardTab);
+    expect(scorecardTab).toHaveAttribute("aria-selected", "true");
+    expect(overviewTab).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute(
+      "aria-labelledby",
+      "match-tab-scorecard",
+    );
+    expect(
+      screen.getByRole("table", {
+        name: /batting card for mumbai mavericks/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("table", {
+        name: /bowling card for chennai chargers/i,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Suresh Babu")).toBeInTheDocument();
+
+    await user.click(commentaryTab);
+    expect(screen.getByTestId("commentary-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("innings-summary-panel")).toBeInTheDocument();
+    expect(screen.queryByTestId("prediction-panel")).toBeNull();
+
+    await user.click(statsTab);
+    const statsPanel = await screen.findByTestId("match-stats-panel");
+    expect(within(statsPanel).getByText("Numbers from the middle")).toBeInTheDocument();
+    expect(within(statsPanel).getByText("Runs", { selector: "p" })).toBeInTheDocument();
+    expect(within(statsPanel).getByText("Run rate", { selector: "p" })).toBeInTheDocument();
+    expect(within(statsPanel).getAllByText("15.00").length).toBeGreaterThan(0);
+    expect(within(statsPanel).getByText("Innings 1")).toBeInTheDocument();
+    expect(calls).toContain("/api/matches/demo/stats");
+
+    // Keyboard navigation moves to the next tab (wrapping back to Overview).
+    await user.keyboard("{ArrowRight}");
+    expect(overviewTab).toHaveAttribute("aria-selected", "true");
+    expect(overviewTab).toHaveFocus();
+    expect(screen.getByTestId("prediction-panel")).toBeInTheDocument();
+  });
+
+  it("shows a retryable error on the Stats tab when stats cannot load", async () => {
+    const user = userEvent.setup();
+    let statsAvailable = false;
+    installApi({
+      stats: () => {
+        if (!statsAvailable) return null;
+        return makeStats({ total_runs: 42, overs: "4.1", run_rate: 10.08 });
+      },
+    });
+    renderApp({ route: "/matches/demo" });
+    await screen.findByText(/0\.2 overs · RR 15\.00/);
+
+    await user.click(screen.getByRole("tab", { name: "Stats" }));
+    expect(
+      await screen.findByText("Could not load match stats", {}, { timeout: 4000 }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("No match cycle")).toBeInTheDocument();
+
+    statsAvailable = true;
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(
+      await within(await screen.findByTestId("match-stats-panel")).findByText(
+        "10.08",
+      ),
+    ).toBeInTheDocument();
   });
 });

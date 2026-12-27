@@ -240,13 +240,13 @@ export function PredictionPanel({
         </div>
       ) : state ? (
         <div className="mt-4 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-slate-500">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-medium uppercase tracking-wider text-slate-500">
             <span data-testid="prediction-backend-state">
-              Backend state · Cycle {state.cycle_number ?? "—"} · Innings{" "}
+              Cycle {state.cycle_number ?? "—"} · Innings{" "}
               {state.innings_number ?? "—"} · Open over{" "}
               {state.open_over ?? "none"}
             </span>
-            <span>{isFetching ? "Syncing…" : "Live from server"}</span>
+            <span>{isFetching ? "Syncing…" : "Up to date"}</span>
           </div>
 
           {error ? (
@@ -255,7 +255,7 @@ export function PredictionPanel({
               role="alert"
             >
               <span>
-                Prediction state refresh failed: {getErrorMessage(error)}
+                Could not refresh prediction state: {getErrorMessage(error)}
               </span>
               <button
                 type="button"
@@ -287,8 +287,7 @@ export function PredictionPanel({
               <span>
                 Calculating Over {pendingEarlier.over_number} result: Over{" "}
                 {pendingEarlier.over_number} is in progress. Actual runs and
-                points are revealed from persisted backend state when it
-                completes.
+                points are revealed when the over finishes.
               </span>
             </div>
           )}
@@ -398,7 +397,7 @@ export function PredictionPanel({
               </p>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
                 Innings {submittedPrediction.innings_number}. Your call is
-                locked in backend state and the result is revealed when Over{" "}
+                locked in and the result is revealed when Over{" "}
                 {submittedPrediction.over_number} completes.
               </p>
             </div>
@@ -417,7 +416,7 @@ export function PredictionPanel({
                 {pendingEarlier
                   ? `Over ${pendingEarlier.over_number} has started or completed. Wait for the revealed result before the next over opens.`
                   : state.cycle_id
-                    ? "The next over has not opened yet or this innings has ended. The panel refreshes automatically from backend state."
+                    ? "The next over has not opened yet or this innings has ended. This panel updates automatically."
                     : "No live innings is in progress yet. Predictions open with the first upcoming over."}
               </p>
             </div>
@@ -544,9 +543,9 @@ export function PredictionPanel({
           </div>
 
           <p className="border-t border-white/[0.06] pt-3 text-[10px] leading-relaxed text-slate-500">
-            Predictions lock in backend state on the first ball of the upcoming
-            over. Exact bucket = 10 pts, adjacent bucket = 3 pts, otherwise 0.
-            Actual over runs include all extras.
+            Predictions lock when the first ball of the over is bowled. Exact
+            bucket = 10 pts, adjacent bucket = 3 pts, otherwise 0. Over runs
+            include all extras.
           </p>
         </div>
       ) : null}

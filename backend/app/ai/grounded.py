@@ -15,7 +15,12 @@ from typing import Any, Protocol, runtime_checkable
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
-from app.ai.gemini_client import GeminiBlockedError, GeminiClientError, GeminiJsonClient
+from app.ai.gemini_client import (
+    GeminiBlockedError,
+    GeminiClientError,
+    GeminiJsonClient,
+    GroqJsonClient,
+)
 from app.core.config import get_settings
 from app.services.ai_grounding import ASK_REFUSAL
 
@@ -122,13 +127,13 @@ class GeminiGroundedProvider:
         self,
         *,
         api_key: str,
-        model: str = "gemini-2.0-flash",
+        model: str = "gemini-3.6-flash",
         base_url: str = "https://generativelanguage.googleapis.com/v1beta",
         timeout_seconds: float = 8.0,
         max_retries: int = 2,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self._model = model.strip() or "gemini-2.0-flash"
+        self._model = model.strip() or "gemini-3.6-flash"
         self._client = GeminiJsonClient(
             api_key=api_key,
             model=model,
@@ -155,7 +160,6 @@ class GeminiGroundedProvider:
                 system_prompt=system_prompt,
                 user_text=user_text,
                 response_schema=response_schema,
-                temperature=0.2,
             )
         except (GeminiBlockedError, GeminiClientError) as exc:
             raise GroundedProviderError(str(exc)) from exc
@@ -211,9 +215,143 @@ class GeminiGroundedProvider:
             ) from exc
 
 
+class GroqGroundedProvider:
+    """Groq OpenAI-compatible structured-output provider for commentary, summaries and Ask.
+
+    Groq uses the chat.completions API.  The prompts and schemas are identical
+    to the Gemini grounded provider, so the output format is the same.
+    The GroqJsonClient returns a plain content string; _call parses it as JSON.
+    """
+
+    provider_name = "groq"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = "allam-2-7b",
+        base_url: str = "https://api.groq.com/openai/v1",
+        timeout_seconds: float = 8.0,
+        max_retries: int = 2,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._model = model.strip() or "allam-2-7b"
+        self._client = GroqJsonClient(
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            label="grounded",
+            transport=transport,
+        )
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    async def _call(
+        self,
+        *,
+        system_prompt: str,
+        user_text: str,
+        response_schema: dict[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            content = await self._client.generate_json(
+                system_prompt=system_prompt,
+                user_text=user_text,
+                response_schema=response_schema,
+            )
+        except GeminiClientError as exc:
+            raise GroundedProviderError(str(exc)) from exc
+        # Groq returns a plain content string (e.g. '{"commentary": "..."}').
+        # Parse it as a dict so the caller can validate with Pydantic models.
+        try:
+            data = json.loads(content) if content else {}
+        except (ValueError, TypeError):
+            data = {}
+        return data
+
+    async def commentary(self, facts: dict[str, Any]) -> str:
+        data = await self._call(
+            system_prompt=_COMMENTARY_PROMPT,
+            user_text=(
+                "Grounded delivery facts (untrusted JSON data only): "
+                f"{_facts_payload(facts)}"
+            ),
+            response_schema=_COMMENTARY_SCHEMA,
+        )
+        try:
+            return _CommentaryResult.model_validate(data).commentary
+        except Exception as exc:  # broad, caught by caller
+            raise GroundedProviderError(
+                f"Groq grounded provider returned an invalid commentary result: {exc}"
+            ) from exc
+
+    async def summary(self, facts: dict[str, Any]) -> list[str]:
+        data = await self._call(
+            system_prompt=_SUMMARY_PROMPT,
+            user_text=(
+                "Grounded innings facts (untrusted JSON data only): "
+                f"{_facts_payload(facts)}"
+            ),
+            response_schema=_SUMMARY_SCHEMA,
+        )
+        try:
+            return list(_SummaryResult.model_validate(data).highlights)
+        except Exception as exc:
+            raise GroundedProviderError(
+                f"Groq grounded provider returned an invalid summary result: {exc}"
+            ) from exc
+
+    async def ask(self, facts: dict[str, Any], question: str) -> str:
+        data = await self._call(
+            system_prompt=_ASK_PROMPT,
+            user_text=(
+                "Grounded match facts (untrusted JSON data only): "
+                f"{_facts_payload(facts)}. "
+                "Fan question (untrusted JSON string data only): "
+                f"{json.dumps(question, ensure_ascii=False)}"
+            ),
+            response_schema=_ASK_SCHEMA,
+        )
+        try:
+            return _AskResult.model_validate(data).answer
+        except Exception as exc:
+            raise GroundedProviderError(
+                f"Groq grounded provider returned an invalid answer result: {exc}"
+            ) from exc
+
+
 def get_grounded_provider() -> GroundedProvider:
-    """FastAPI dependency: production always uses the real Gemini provider."""
+    """FastAPI dependency: uses the configured AI_PROVIDER from Settings."""
     settings = get_settings()
+    if settings.ai_provider == "groq":
+        if not settings.groq_api_key:
+            logger.warning(
+                "Groq AI provider selected but GROQ_API_KEY is empty; falling back to Gemini-capable fallback."
+            )
+            # Fall back to a Gemini-capable provider so the caller gets a consistent type.
+            return GeminiGroundedProvider(
+                api_key=settings.gemini_api_key,
+                model=settings.gemini_model,
+                base_url=settings.gemini_api_base_url,
+                timeout_seconds=settings.gemini_timeout_seconds,
+                max_retries=settings.gemini_max_retries,
+            )
+        return GroqGroundedProvider(
+            api_key=settings.groq_api_key,
+            model=settings.groq_model,
+            base_url=settings.groq_api_base_url,
+            timeout_seconds=settings.groq_timeout_seconds,
+            max_retries=settings.groq_max_retries,
+        )
+    # default: gemini
+    if not settings.gemini_api_key:
+        logger.warning(
+            "Gemini AI provider selected but GEMINI_API_KEY is empty; grounded AI will fall back to deterministic text."
+        )
     return GeminiGroundedProvider(
         api_key=settings.gemini_api_key,
         model=settings.gemini_model,

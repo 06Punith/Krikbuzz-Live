@@ -26,7 +26,7 @@ export function RecentDeliveries({
       <div className="flex items-center justify-between gap-3">
         <div>
           <p className="text-[11px] font-bold uppercase tracking-[0.22em] text-buzz-400">
-            Sequence strip
+            This innings
           </p>
           <h2 className="mt-1 font-display text-2xl font-extrabold uppercase leading-none tracking-wide text-white">
             Recent deliveries
@@ -35,13 +35,13 @@ export function RecentDeliveries({
         <Badge tone="neutral">{recent.length} latest</Badge>
       </div>
       <p className="mt-2 text-xs text-slate-400">
-        Latest sequence numbers first, straight from applied persisted deliveries.
+        The latest balls from this innings, newest first.
       </p>
 
       {recent.length === 0 ? (
         <p className="mt-4 rounded-xl border border-dashed border-white/10 bg-ink-950/40 px-3 py-5 text-center text-xs text-slate-500">
           {innings === null
-            ? "Scorecard pending."
+            ? "Waiting for the scorecard."
             : "No deliveries yet in this innings."}
         </p>
       ) : (

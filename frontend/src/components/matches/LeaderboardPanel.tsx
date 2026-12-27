@@ -186,8 +186,8 @@ export function LeaderboardPanel({
                 No points on the board yet
               </p>
               <p className="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-slate-400">
-                The table opens as soon as a completed over with predictions is
-                scored in backend state.
+                The table opens as soon as the first completed over with
+                predictions is scored.
               </p>
             </div>
           ) : (
@@ -273,7 +273,7 @@ export function LeaderboardPanel({
             </div>
           )}
           <p className="mt-3 flex items-center justify-between gap-2 text-[10px] text-slate-500">
-            <span>Persisted scores only · updates live when overs complete</span>
+            <span>Scores update as each over completes</span>
             {isFetching && <span>Updating…</span>}
           </p>
         </>
