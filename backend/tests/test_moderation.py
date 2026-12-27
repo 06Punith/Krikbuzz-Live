@@ -22,6 +22,7 @@ from app.ai.moderation import (
     ModerationProviderError,
     get_moderation_provider,
 )
+from app.core.config import get_settings
 
 API_KEY = "gemini-test-key-do-not-leak"
 MODEL = "gemini-test-model"
@@ -715,7 +716,15 @@ async def test_timeout_is_retried_and_logs_no_secrets(
     assert "ReadTimeout" in caplog.text
 
 
-async def test_factory_returns_real_gemini_provider() -> None:
-    provider = get_moderation_provider()
-    assert isinstance(provider, GeminiModerationProvider)
-    assert isinstance(provider, ModerationProvider)
+async def test_factory_returns_real_gemini_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Ignore any developer .env selection (for example AI_PROVIDER=groq).
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    get_settings.cache_clear()
+    try:
+        provider = get_moderation_provider()
+        assert isinstance(provider, GeminiModerationProvider)
+        assert isinstance(provider, ModerationProvider)
+    finally:
+        get_settings.cache_clear()

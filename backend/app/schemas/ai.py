@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-AiProvider = Literal["gemini", "fallback"]
+AiProvider = Literal["gemini", "groq", "fallback"]
 
 
 class CommentaryItem(BaseModel):

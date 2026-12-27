@@ -10,7 +10,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 import app.models  # noqa: F401 - registers models on Base.metadata
-from app.core.config import get_settings
+from app.core.config import get_settings, normalize_async_database_url
 from app.db.base import Base
 
 config = context.config
@@ -22,7 +22,9 @@ target_metadata = Base.metadata
 
 
 def get_database_url() -> str:
-    return os.environ.get("DATABASE_URL") or get_settings().database_url
+    return normalize_async_database_url(
+        os.environ.get("DATABASE_URL") or get_settings().database_url
+    )
 
 
 def run_migrations_offline() -> None:

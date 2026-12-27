@@ -433,7 +433,7 @@ class GroqJsonClient:
         system_prompt: str,
         user_text: str,
         response_schema: dict[str, Any],
-    ) -> dict[str, Any]:
+    ) -> str:
         if not self._api_key:
             logger.debug("Groq %s provider called without an API key", self._label)
             raise GeminiClientError(
@@ -492,9 +492,9 @@ class GroqJsonClient:
                 if response.status_code == 429:
                     # Groq does not always return structured error bodies;
                     # treat 429 as a transient quota issue and raise so the
-                    # caller can apply the daily‑quota cooldown machinery.
+                    # caller can apply the daily-quota cooldown machinery.
                     logger.warning(
-                        "Groq %s HTTP 429 (rate‑limited), attempt %s/%s",
+                        "Groq %s HTTP 429 (rate-limited), attempt %s/%s",
                         self._label,
                         attempt,
                         attempts,
@@ -539,9 +539,7 @@ class GroqJsonClient:
                 # Groq returns {"choices":[{"message":{"content": "...", ...}}]}
                 choices = payload.get("choices")
                 if not isinstance(choices, list) or not choices:
-                    raise GeminiClientError(
-                        "Groq provider returned no choices."
-                    )
+                    raise GeminiClientError("Groq provider returned no choices.")
                 delta = choices[0].get("delta") or {}
                 content = delta.get("content")
                 if not isinstance(content, str):
@@ -554,9 +552,7 @@ class GroqJsonClient:
                             "Groq provider returned unexpected JSON structure."
                         )
                 if not content:
-                    raise GeminiClientError(
-                        "Groq provider returned empty content."
-                    )
+                    raise GeminiClientError("Groq provider returned empty content.")
                 # Groq returns {"choices":[{"delta":{"content":"..."}}]}; extract
                 # the content string so callers (moderation or grounded) can validate
                 # it with their own Pydantic schemas.

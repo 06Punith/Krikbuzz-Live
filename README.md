@@ -2,10 +2,10 @@
 
 A live T20 cricket match centre built for **India AI Open Round 2 — Full Stack Developer (Build)**.
 
-> **Current status (26 Dec 2026): Phases 0–5 implemented and verified; final
-> submission verification sprint complete in the working tree (changes not yet
-> committed or pushed, pending developer approval).** Accounts, server-side
-> roles, the isolated Docker stack, the T20 cricket scoring engine, persisted
+> **Current status (27 Dec 2026): Phases 0–5 implemented and verified; submission
+> fixes are committed and pushed to `main` (`70bea88`, GitHub:
+> <https://github.com/06Punith/Krikbuzz-Live>).** Accounts, server-side roles,
+> the isolated Docker stack, the T20 cricket scoring engine, persisted
 > match/ball history APIs, the autonomous `demo` simulator, the transactional
 > outbox publisher worker, Redis Pub/Sub per-match fan-out, the `/ws` WebSocket
 > live feed, the React live match centre (replay-safe reconnect/gap recovery),
@@ -13,19 +13,17 @@ A live T20 cricket match centre built for **India AI Open Round 2 — Full Stack
 > persistent AI-moderated fan chat, and grounded AI commentary, Ask the Match
 > and innings summaries with durable `ai_jobs` processing, deterministic
 > labelled fallbacks and an `ai-worker` are implemented against real FastAPI,
-> PostgreSQL and Redis services. A real Gemini key is configured locally:
-> real `gemini-3.6-flash` grounded commentary was persisted (6 rows), while
-> live chat accepted/rejected verdicts are currently blocked by Google Free
-> Tier daily quota exhaustion (20 requests/day, HTTP 429). Confirmed
-> daily-quota 429s are now treated as non-retryable with a bounded cooldown,
-> chat remains fail-closed `503`, and transient rate limits/5xx/timeouts still
-> retry; mocked-transport tests cover accepted/rejected moderation paths. See
-> [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) for the phase-by-phase
-> source of truth, [`docs/FINAL_SUBMISSION_VERIFICATION.md`](docs/FINAL_SUBMISSION_VERIFICATION.md)
-> for measured evidence and [`DEMO_GUIDE.md`](DEMO_GUIDE.md) for the evaluator
-> demo script and external-API failure backups. Later phases (6–8), including
-> production deployment, have not started and await explicit developer
-> approval.
+> PostgreSQL and Redis services. AI provider selection supports **Gemini**
+> (default) and optional **Groq** (`AI_PROVIDER=groq`, verified model
+> `allam-2-7b`); with Groq configured locally, moderation and Ask use Groq while
+> `ai-worker` defaults to labelled deterministic fallback to avoid free-tier RPM
+> contention. Missing/failing providers fail closed (chat `503`) or fall back
+> honestly. **No production deployment of this codebase exists yet** (Phase 8;
+> no hosting credentials on the build machine); the older public
+> `krikbuzz-live.vercel.app` / `krikbuzz-live.onrender.com` sites serve a
+> different, older project. See [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md),
+> [`docs/FINAL_SUBMISSION_VERIFICATION.md`](docs/FINAL_SUBMISSION_VERIFICATION.md),
+> [`DEMO_GUIDE.md`](DEMO_GUIDE.md) and [`AI_USAGE_LOG.md`](AI_USAGE_LOG.md).
 
 ## What works today
 
@@ -73,15 +71,19 @@ persists and returns deterministic factual fallbacks clearly labelled
   ordered batches → Redis Pub/Sub) and `ai-worker` (durable `ai_jobs` queue with
   renewable DB leases, grounded provider calls outside transactions, fenced
   result persistence and heartbeat).
-- **AI moderation:** `GeminiModerationProvider` (`app/ai/moderation.py`) via
-  Gemini `generateContent` structured output; replaceable `ModerationProvider`
-  interface (deterministic provider injected only in tests).
-- **Grounded AI:** shared `GeminiJsonClient` transport with
-  `GeminiGroundedProvider` (`app/ai/grounded.py`) for commentary, summaries and
-  Ask the Match; pure validation, intent detection and deterministic fallbacks
-  live in `app/services/ai_grounding.py`; retrieval/authorization/service logic
-  lives in `app/services/ai_service.py`. A scripted provider is used only in
-  tests; production always uses the real Gemini provider when a key is present.
+- **AI moderation:** `GeminiModerationProvider` or optional
+  `_GroqModerationProvider` (`app/ai/moderation.py`), selected by `AI_PROVIDER`
+  (`gemini` default / `groq`); replaceable `ModerationProvider` interface
+  (deterministic provider injected only in tests).
+- **Grounded AI:** shared `GeminiJsonClient`/`GroqJsonClient` transports with
+  `GeminiGroundedProvider`/`GroqGroundedProvider` (`app/ai/grounded.py`) for
+  commentary, summaries and Ask the Match; pure validation, intent detection
+  and deterministic fallbacks live in `app/services/ai_grounding.py`;
+  retrieval/authorization/service logic lives in `app/services/ai_service.py`.
+  A scripted provider is used only in tests; production selects the configured
+  provider, missing keys/provider errors/invalid output fall back
+  deterministically, and `ai-worker` defaults to deterministic fallback to avoid
+  free-tier RPM contention with interactive moderation/Ask.
 - **Edge / runtime:** Nginx (static SPA + `/api` and `/ws` reverse proxy),
   Docker Compose.
 
@@ -358,6 +360,20 @@ Administrators can also trigger persisted deliveries with
 body `{"count": 1}` up to `20`). Fans receive `403`; unauthenticated callers
 receive `401`.
 
+## Test accounts and logins
+
+No default, shared or demo credentials are committed to this repository; tracked
+configuration contains placeholders only.
+
+- **Fan test account:** create one at `/signup` (or `POST /api/auth/signup`).
+  Any valid email and policy-compliant password works; the server always assigns
+  the `fan` role even if a role field is submitted.
+- **Admin test account (optional):** seed one through the environment-driven
+  `scripts/seed_admin.py` command above using your own `ADMIN_EMAIL` and
+  `ADMIN_PASSWORD`, then sign in at `/login` and open `/admin`.
+- Disposable fan accounts created during local verification live only in the
+  local Docker volume and are not portable credentials.
+
 ## Environment variables
 
 Copy `.env.example` to `.env`. Never commit `.env`; it is ignored by Git and
@@ -391,12 +407,19 @@ excluded from Docker build contexts.
 | `REALTIME_CHANNEL_PREFIX` | `krikbuzz:match` | Redis Pub/Sub channel prefix (`{prefix}:{matchId}:events`). Change when environments share one Redis server; Pub/Sub is not isolated by Redis DB number. |
 | `CHAT_RATE_LIMIT_MESSAGES` | `5` | Chat messages allowed per user per rolling window (Redis Lua, fail closed). Every attempt reaching the handler counts, including moderation rejections. |
 | `CHAT_RATE_LIMIT_WINDOW_SECONDS` | `10` | Rolling chat rate-limit window in seconds. |
-| `AI_PROVIDER` | `gemini` | AI provider selection (only `gemini` supported; production dependencies always use the real Gemini providers). |
+| `AI_PROVIDER` | `gemini` | AI provider for backend chat moderation and Ask: `gemini` (default) or `groq`. Missing/invalid keys fail closed (moderation `503`) or settle as labelled deterministic fallback. |
 | `GEMINI_API_KEY` | empty | Real Gemini API key for chat moderation and grounded AI (sent only in the `x-goog-api-key` header). Empty or quota-exhausted means chat POST fails closed with `503` and grounded AI jobs/Ask settle as labelled `provider="fallback"` deterministic text. Never commit the real key. |
 | `GEMINI_MODEL` | `gemini-3.6-flash` | Gemini model used for structured moderation and grounded AI output. `gemini-2.0-flash` was shut down on June 1, 2026; override only with a currently supported model. |
 | `GEMINI_API_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta` | Configurable Gemini API base URL. |
 | `GEMINI_TIMEOUT_SECONDS` | `8` | Gemini request timeout in seconds (`> 0`, `<= 60`). |
 | `GEMINI_MAX_RETRIES` | `2` | Additional Gemini attempts on transport/timeout/temporary 429/5xx failures (`0..5`). Confirmed daily-quota (RPD) 429s are not retried and instead start a bounded process-local cooldown. |
+| `GROQ_API_KEY` | empty | Optional Groq key used when `AI_PROVIDER=groq` (Bearer auth to Groq; load from untracked root `.env`). Never commit the real key. |
+| `GROQ_MODEL` | `allam-2-7b` | Groq model for moderation and grounded output (`allam-2-7b` is the verified default). |
+| `GROQ_API_BASE_URL` | `https://api.groq.com/openai/v1` | Groq OpenAI-compatible API base URL. |
+| `GROQ_TIMEOUT_SECONDS` | `8` | Groq request timeout (`> 0`, `<= 60`). |
+| `GROQ_MAX_RETRIES` | `2` | Additional Groq attempts on transient/429 failures (`0..5`). |
+| `AI_WORKER_AI_PROVIDER` | `gemini` | Optional `ai-worker` provider isolation; defaults to Gemini with an empty key (fast deterministic fallback) so ~24 worker calls/min do not exhaust a shared free-tier Groq RPM pool. Set to `groq` with `AI_WORKER_GROQ_API_KEY` to enable Groq commentary/summaries. |
+| `AI_WORKER_GROQ_API_KEY` / `AI_WORKER_GEMINI_API_KEY` | empty | Provider keys for `ai-worker` only (isolated from interactive moderation/Ask). |
 | `AI_WORKER_POLL_INTERVAL_SECONDS` | `0.25` | `ai-worker` idle poll delay (`> 0`). |
 | `AI_WORKER_LEASE_SECONDS` | `30` | Renewable processing lease for a claimed `ai_jobs` row; also the fencing token value (`> 0`). |
 | `AI_WORKER_RETRY_SECONDS` | `2` | Base delay before retrying an unexpected failed job; backs off exponentially up to `AI_WORKER_MAX_ATTEMPTS`. |
@@ -488,6 +511,25 @@ prints p50/p95/max persistence-to-client latency.
 
 ### Verified results (final submission verification 2026-12-26; earlier phases retained)
 
+- **Submission readiness verification (measured 2026-12-27):** fixes committed
+  and pushed to `main` at `70bea88`; subsequent provider/labelling fix and docs
+  in the follow-up commit. Full backend suite **329 passed** (`pytest -q`)
+  against real PostgreSQL 16 and Redis 7; `ruff check app tests migrations`
+  clean; `ruff format --check app tests migrations` clean (97 files); `mypy app`
+  clean (66 source files); frontend `npm run typecheck` and `npm run lint`
+  clean; **103 passed**
+  across **13 test files** (Vitest 5.1.2); `npm run build` succeeds. All seven
+  Docker services healthy; `/api/health` and `/api/health/ready` green through
+  Nginx; live smoke verified signup/login/role enforcement/logout revocation,
+  demo match + persisted ball history, prediction submit + state, leaderboard,
+  WebSocket live ball delivery, scorecard/stats/commentary/summaries, and Groq
+  provider selection from root `.env` (`_GroqModerationProvider` +
+  `GroqGroundedProvider`; Gemini provider selection verified by override).
+  Live Groq moderation verdicts were verified (benign `allowed=true`, abusive
+  `allowed=false`); live Groq Ask is verified after the provider-label fix.
+  `ai-worker` defaults to deterministic fallback to avoid Groq free-tier 429s
+  starving moderation/Ask. Production deployment remains blocked (no hosting
+  credentials/config). Details in `docs/FINAL_SUBMISSION_VERIFICATION.md`.
 - **Final submission verification (measured 2026-12-26):** full backend suite
   **326 passed** (`pytest -q`, 34 third-party deprecation warnings, 286.36 s)
   against real PostgreSQL 16 and Redis 7; `ruff check app tests` clean;
@@ -765,7 +807,10 @@ Detailed evidence, limitations and the phase roadmap are in
 - Local Compose serves HTTP only; HTTPS/WSS, managed PostgreSQL/Redis, secret
   management and CI/E2E/browser suites are later phases (7–8). Phases 6–8 (PWA,
   Web Push, voice, hardening, production deployment) are not implemented; the app
-  currently runs on the developer's machine via Docker Compose only.
+  currently runs on the developer's machine via Docker Compose only. Railway CLI
+  is not installed/authenticated on the build machine and no hosting token is
+  available; the exact Railway runbook is in
+  [`docs/RAILWAY_DEPLOYMENT.md`](docs/RAILWAY_DEPLOYMENT.md).
 - Local development/verification data (simulator history, disposable fan
   accounts, real Gemini commentary rows) exists only in the local Docker volume
   and is not committed; a fresh checkout with an empty database gets simulated
@@ -774,10 +819,14 @@ Detailed evidence, limitations and the phase roadmap are in
 
 ## Documentation
 
+- [`AI_USAGE_LOG.md`](AI_USAGE_LOG.md) — AI usage disclosure (development
+  assistance and runtime AI providers, grounding and fallback behaviour).
 - [`DEMO_GUIDE.md`](DEMO_GUIDE.md) — concise evaluator demo sequence, expected
   results and external-API failure backups.
 - [`docs/FINAL_SUBMISSION_VERIFICATION.md`](docs/FINAL_SUBMISSION_VERIFICATION.md)
-  — measured 26 Dec 2026 verification evidence and remaining blockers.
+  — measured verification evidence (26–27 Dec 2026) and remaining blockers.
+- [`docs/RAILWAY_DEPLOYMENT.md`](docs/RAILWAY_DEPLOYMENT.md) — exact Railway
+  production deployment runbook and verification checklist.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — invariants, data flow, implemented
   engine/simulator/outbox/WebSocket/AI design, schema summary, security model,
   scaling notes and trade-offs.

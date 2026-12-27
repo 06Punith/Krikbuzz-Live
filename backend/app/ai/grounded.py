@@ -216,7 +216,7 @@ class GeminiGroundedProvider:
 
 
 class GroqGroundedProvider:
-    """Groq OpenAI-compatible structured-output provider for commentary, summaries and Ask.
+    """Groq OpenAI-compatible structured-output provider for commentary/Ask.
 
     Groq uses the chat.completions API.  The prompts and schemas are identical
     to the Gemini grounded provider, so the output format is the same.
@@ -330,9 +330,10 @@ def get_grounded_provider() -> GroundedProvider:
     if settings.ai_provider == "groq":
         if not settings.groq_api_key:
             logger.warning(
-                "Groq AI provider selected but GROQ_API_KEY is empty; falling back to Gemini-capable fallback."
+                "Groq AI provider selected but GROQ_API_KEY is empty; "
+                "falling back to a Gemini-capable provider (deterministic fallback)."
             )
-            # Fall back to a Gemini-capable provider so the caller gets a consistent type.
+            # Return a Gemini-capable provider for a consistent type.
             return GeminiGroundedProvider(
                 api_key=settings.gemini_api_key,
                 model=settings.gemini_model,
@@ -350,7 +351,8 @@ def get_grounded_provider() -> GroundedProvider:
     # default: gemini
     if not settings.gemini_api_key:
         logger.warning(
-            "Gemini AI provider selected but GEMINI_API_KEY is empty; grounded AI will fall back to deterministic text."
+            "Gemini AI provider selected but GEMINI_API_KEY is empty; "
+            "grounded AI will fall back to deterministic text."
         )
     return GeminiGroundedProvider(
         api_key=settings.gemini_api_key,

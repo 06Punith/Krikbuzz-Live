@@ -18,7 +18,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.ai.grounded import GroundedProvider, GroundedProviderError
-from app.ai.moderation import get_moderation_provider
 from app.models.ai import AiCommentary, InningsSummary
 from app.models.match import Match, MatchCycle, Player, Team
 from app.models.scoring import Ball, Innings
@@ -584,9 +583,14 @@ async def answer_prepared_ask(
             is_fallback=True,
             refused=answer == ASK_REFUSAL,
         )
-    provider_label = answer.provider if hasattr(answer, "provider") else "gemini"
-    # Map the provider to our canonical labels; groq is mapped to "groq"
-    canonical_provider = provider_label if provider_label in ("gemini", "groq", "fallback") else "fallback"
+    # Label the answer from the provider that actually produced it; unknown
+    # provider names fail closed to the fallback label.
+    provider_label = getattr(provider, "provider_name", "gemini")
+    canonical_provider: AiProvider = "fallback"
+    if provider_label == "gemini":
+        canonical_provider = "gemini"
+    elif provider_label == "groq":
+        canonical_provider = "groq"
     if answer == ASK_REFUSAL:
         return AskAnswer(
             answer=ASK_REFUSAL,

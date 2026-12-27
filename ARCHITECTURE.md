@@ -493,9 +493,13 @@ docs/                 DATABASE_SCHEMA.md, phase reports and protocol notes
     commentary, summaries and Ask; prompts frame facts as controlled data,
     forbid SQL/tool use, validate structured output against facts and map
     safety blocks/malformed/invalid output to `GroundedProviderError`;
-  - production dependency always constructs the real Gemini provider; a
-    `ScriptedGroundedProvider` exists only in tests. Missing key/provider error/
-    invalid output settles immediately as labelled deterministic fallback.
+  - `AI_PROVIDER` selects `gemini` (default) or optional `groq`
+    (`allam-2-7b` via the OpenAI-compatible `GroqJsonClient`); Groq returns a
+    JSON content string parsed and validated with the same Pydantic models.
+    Missing/unknown keys fall back to a Gemini-capable provider that fails
+    closed/falls back; a `ScriptedGroundedProvider` exists only in tests.
+    Missing key/provider error/invalid output settles immediately as labelled
+    deterministic fallback.
 - **Durable queue and worker** (`app/workers/ai_worker.py`, `scoring_service.py`):
   - ball persistence inserts one `commentary` job in the same transaction;
     innings completion inserts one `innings_summary` job (first and second
@@ -1019,8 +1023,22 @@ token-in-JSON API contract. This is XSS-exposed; mitigations are a strict CSP,
 React escaping, short token lifetime, and logout revocation. A production hardening
 step would use an HttpOnly cookie/BFF while keeping the contract response.
 
-## 14. Deployment _(local stack through Phase 5; production is Phase 8)_
+## 14. Deployment _(local stack; production is Phase 8 — not deployed)_
 
+- **Deployment status (27 Dec 2026):** no production deployment of this
+  codebase exists; no hosting credentials or platform config are present on the
+  build machine. The older public `krikbuzz-live.vercel.app` and
+  `krikbuzz-live.onrender.com` deployments serve a different older project and
+  do not run this repository's code. Production requires a host running the
+  seven-service Docker Compose stack (or equivalent managed PostgreSQL/Redis +
+  backend/worker/frontend services) with production secrets, HTTPS/WSS and
+  verified public health/readiness.
+- **Provider selection and worker isolation (27 Dec 2026):** `AI_PROVIDER`
+  selects Gemini (default) or Groq for backend moderation and Ask. `ai-worker`
+  supports `AI_WORKER_AI_PROVIDER` / `AI_WORKER_GROQ_API_KEY` and defaults to
+  Gemini-with-empty-key (deterministic fallback), because calling Groq for every
+  delivery (~24/min) exhausted free-tier RPM and caused HTTP 429s that starved
+  interactive moderation/Ask.
 - Docker Compose project `krikbuzz-live`: PostgreSQL 16, Redis 7, backend
   (`Dockerfile.backend`, Alembic on start), frontend (Nginx multi-stage image),
   `simulator` worker, `outbox` publisher worker and `ai-worker`. All seven have

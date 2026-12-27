@@ -362,7 +362,7 @@ export interface ChatHistoryResponse {
   has_more: boolean;
 }
 
-export type AiProvider = "gemini" | "fallback";
+export type AiProvider = "gemini" | "groq" | "fallback";
 
 export interface CommentaryItem {
   id: string;

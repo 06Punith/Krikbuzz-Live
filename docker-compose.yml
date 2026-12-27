@@ -200,7 +200,15 @@ services:
       dockerfile: Dockerfile.backend
     restart: unless-stopped
     entrypoint: ["python", "-m", "app.workers.ai_worker"]
-    environment: *backend-env
+    environment:
+      <<: *backend-env
+      # The worker calls the provider on every delivery (~24/min), which exhausts
+      # low free-tier RPM limits shared with interactive moderation/Ask. Default
+      # it to the fallback path (Gemini provider with no key); set
+      # AI_WORKER_AI_PROVIDER=groq and AI_WORKER_GROQ_API_KEY to enable Groq here.
+      AI_PROVIDER: ${AI_WORKER_AI_PROVIDER:-gemini}
+      GEMINI_API_KEY: ${AI_WORKER_GEMINI_API_KEY:-}
+      GROQ_API_KEY: ${AI_WORKER_GROQ_API_KEY:-}
     depends_on:
       db:
         condition: service_healthy

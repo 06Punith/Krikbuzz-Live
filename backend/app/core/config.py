@@ -1,8 +1,18 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def normalize_async_database_url(url: str) -> str:
+    """Normalize managed PostgreSQL URLs (Railway/Render/Heroku) for asyncpg."""
+    if url.startswith("postgres://"):
+        return "postgresql+asyncpg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+asyncpg://" + url[len("postgresql://") :]
+    return url
+
 
 _WEAK_SECRET_MARKERS = (
     "change-me",
@@ -118,6 +128,11 @@ class Settings(BaseSettings):
         max_length=80,
         pattern=r"^[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*$",
     )
+
+    @field_validator("database_url")
+    @classmethod
+    def _normalize_database_url(cls, value: str) -> str:
+        return normalize_async_database_url(value)
 
     def validate_runtime(self) -> None:
         """Fail fast on unsafe runtime configuration.

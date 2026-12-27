@@ -86,5 +86,5 @@ export function groundedProviderLabel(item: {
   if (item.is_fallback || item.provider === "fallback") {
     return "Deterministic fallback";
   }
-  return "AI · Gemini";
+  return item.provider === "groq" ? "AI · Groq" : "AI · Gemini";
 }

@@ -1,18 +1,23 @@
 # Krikbuzz Live — Evaluator Demo Guide
 
-Last verified: **26 Dec 2026**. This guide covers the reliable local demo
-sequence, expected results and backups when the external Gemini API is
-unavailable or quota-exhausted. Measured evidence is in
+Last verified: **27 Dec 2026**. This guide covers the reliable local demo
+sequence, expected results and backups when the external AI API is unavailable
+or rate-limited. Measured evidence is in
 [`docs/FINAL_SUBMISSION_VERIFICATION.md`](docs/FINAL_SUBMISSION_VERIFICATION.md).
 
-> **Current Gemini status (26 Dec 2026):** a real key is configured locally and
-> produced real `gemini-3.6-flash` grounded commentary, but the Google Free Tier
-> daily quota (20 requests/day) is currently exhausted. Until it resets, expect
-> **Fan Chat POST to return fail-closed `503`** (benign and abusive messages are
-> both blocked, never accepted) and **AI commentary/summaries/Ask to use clearly
-> labelled deterministic fallback**. Everything else works normally. After reset
-> (observed `RetryInfo` ≈13:30 IST / 08:00 UTC on 26 Dec 2026), chat can be
-> demonstrated live with a configured key.
+> **Current AI status (27 Dec 2026):** the app supports **Gemini** (default) and
+> optional **Groq** (`AI_PROVIDER=groq`, verified model `allam-2-7b`). In the
+> verified local configuration, root `.env` selects Groq: benign/abusive chat
+> moderation works live, Ask uses Groq when the key's rate limit allows, and
+> `ai-worker` defaults to deterministic fallback (`AI_WORKER_AI_PROVIDER=gemini`
+> with no key) so ~24 worker calls/min do not exhaust the free-tier Groq RPM
+> shared with chat/Ask. If the provider is missing, rate-limited or errors,
+> **Fan Chat POST fails closed `503`** (never accepts unmoderated text) and
+> **commentary/summaries/Ask settle as clearly labelled deterministic fallback**.
+> Everything else (live scores, predictions, leaderboard, WebSocket) is
+> unaffected. No default test credentials are shipped: sign up a fan at
+> `/signup` or seed an admin as shown below. Production deployment is not yet
+> available (see README/verification doc).
 
 ## 1. Start the stack (PowerShell, repository root)
 
@@ -24,7 +29,9 @@ free; PowerShell. No secret values are printed by any command below.
 Copy-Item .env.example .env
 # Edit .env and set a strong SECRET_KEY:
 #   python -c "import secrets; print(secrets.token_urlsafe(48))"
-# Optional: set GEMINI_API_KEY=<real key> for live moderation/grounded AI.
+# Optional live AI (choose one): GEMINI_API_KEY=<key> with AI_PROVIDER=gemini
+# (default), or AI_PROVIDER=groq with GROQ_API_KEY=<key> (model allam-2-7b).
+# Keep ai-worker isolation defaults unless you have Groq quota for the worker.
 # Never commit .env.
 
 docker compose up -d --build

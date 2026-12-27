@@ -15,6 +15,7 @@ from app.ai.grounded import (
     GroundedProviderError,
     get_grounded_provider,
 )
+from app.core.config import get_settings
 
 API_KEY = "gemini-grounded-test-key-do-not-leak"
 MODEL = "gemini-grounded-test-model"
@@ -417,7 +418,15 @@ async def test_timeout_is_retried_and_logs_no_secrets(
     assert "ReadTimeout" in caplog.text
 
 
-def test_factory_returns_real_gemini_provider() -> None:
-    provider = get_grounded_provider()
-    assert isinstance(provider, GeminiGroundedProvider)
-    assert isinstance(provider, GroundedProvider)
+def test_factory_returns_real_gemini_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Ignore any developer .env selection (for example AI_PROVIDER=groq).
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    get_settings.cache_clear()
+    try:
+        provider = get_grounded_provider()
+        assert isinstance(provider, GeminiGroundedProvider)
+        assert isinstance(provider, GroundedProvider)
+    finally:
+        get_settings.cache_clear()

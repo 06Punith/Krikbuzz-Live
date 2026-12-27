@@ -97,6 +97,11 @@ class SummaryOutcome:
 AiOutcome = CommentaryOutcome | SummaryOutcome
 
 
+def _provider_label(provider: GroundedProvider) -> str:
+    name = getattr(provider, "provider_name", "gemini")
+    return "groq" if name == "groq" else "gemini"
+
+
 def _provider_model(provider: GroundedProvider) -> str | None:
     model = getattr(provider, "model", None)
     if isinstance(model, str) and model.strip():
@@ -249,7 +254,7 @@ class AiWorker:
                 return CommentaryOutcome(
                     data=commentary_data,
                     text=text,
-                    provider="gemini",
+                    provider=_provider_label(provider),
                     model=_provider_model(provider),
                     is_fallback=False,
                 )
@@ -259,7 +264,7 @@ class AiWorker:
             return SummaryOutcome(
                 data=summary_data,
                 highlights=highlights,
-                provider="gemini",
+                provider=_provider_label(provider),
                 model=_provider_model(provider),
                 is_fallback=False,
             )

@@ -241,7 +241,7 @@ function parseLeaderboardEvent(
 }
 
 function isProvider(value: unknown): value is AiProvider {
-  return value === "gemini" || value === "fallback";
+  return value === "gemini" || value === "groq" || value === "fallback";
 }
 
 function isTimestamp(value: unknown): value is string {

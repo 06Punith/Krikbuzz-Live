@@ -1,8 +1,13 @@
-# Krikbuzz Live — Final Submission Verification (2026-12-26)
+# Krikbuzz Live — Final Submission Verification (2026-12-26; addendum 2026-12-27)
 
-Measured evidence for the final submission-readiness sprint. Latest pushed commit
-remains `f934ef0`; all changes in this sprint are in the working tree and were
-**not committed or pushed** (pending explicit developer approval).
+> **Addendum (27 Dec 2026):** the 26 Dec changes plus Groq provider support, UI
+> refresh and fixes were committed and pushed to `main` (`70bea88`, followed by
+> a provider-label/labelling/docs commit). The 26 Dec evidence below is kept as
+> historical; see section 10 for the latest measured verification and the
+> production deployment blocker.
+
+Measured evidence for the 26 Dec final submission-readiness sprint (at that time
+the latest pushed commit was `f934ef0` and the changes were uncommitted).
 
 Evaluator demo steps and external-API failure backups:
 [`../DEMO_GUIDE.md`](../DEMO_GUIDE.md). Phase tracker:
@@ -210,3 +215,50 @@ Docs:
   production deployment exists, live Gemini accepted/rejected moderation
   verdicts are verified with available quota, and the working-tree changes are
   reviewed, committed and pushed with developer approval.
+
+## 10. Addendum — 27 Dec 2026 submission fixes and deployment blocker
+
+- **Git:** 26 Dec work + Groq provider/UI refresh pushed at `70bea88` on `main`
+  (`https://github.com/06Punith/Krikbuzz-Live`); follow-up provider-label,
+  migration, deployment-support and documentation commit pushed to `origin/main`.
+- **Backend verification (27 Dec):** final full suite after migration
+  `0005_groq_provider_constraints`, managed-PostgreSQL URL normalization,
+  provider-label fixes and worker/service-role changes: **329 passed**
+  (`pytest -q`, 34 warnings in 281.09 s) against PostgreSQL 16 + Redis 7.
+  `ruff check app tests migrations` clean, `ruff format --check app tests
+  migrations` clean (97 files), `mypy app` clean (66 files). Migration `0005`
+  applied locally; both `ai_commentary` and `innings_summaries` CHECK
+  constraints allow `('gemini','groq','fallback')`.
+- **Frontend verification (27 Dec):** Vitest **103 passed** across **13 files**;
+  `npm run typecheck` and `npm run lint` clean; `npm run build` succeeds.
+- **Provider label fixes:** Groq provider selection was verified locally from
+  root `.env` (`ai_provider=groq`, `groq_key_set=True`, model `allam-2-7b`,
+  `_GroqModerationProvider` + `GroqGroundedProvider`); Gemini override selects
+  `GeminiModerationProvider` + `GeminiGroundedProvider`; missing key falls back.
+  `ai_worker` now records the actual provider label (`gemini`/`groq`) rather
+  than hardcoding `gemini`. `ai-worker` remains isolated by default
+  (`AI_PROVIDER=gemini`, empty key) so it settles labelled deterministic
+  fallback without consuming shared free-tier Groq RPM.
+- **Live Docker smoke (27 Dec):** seven services healthy; health/readiness green;
+  `smoke_final.py` **24/24 passed** including signup/login/logout revocation,
+  role enforcement, persisted demo ball history, prediction submission/state,
+  leaderboard, WebSocket live ball delivery, benign chat accepted via Groq
+  moderation (`200`), abusive chat rejected (`422`), Ask grounded/refusal,
+  scorecard/stats/commentary/summaries, and admin simulate authorization.
+  `chat_ask_check.py` also verified benign chat `200` + abusive chat `422`;
+  Ask answers remain correctly labelled `provider="groq"` when Groq succeeds or
+  `provider="fallback", is_fallback=true` when rate-limited.
+- **Deployment blocker (honest):** **no production deployment of this codebase
+  exists.** The build machine has no Railway CLI, no `~/.railway` session, no
+  `RAILWAY_TOKEN`/`RAILWAY_API_TOKEN`, and no other hosting credentials or
+  deployment configs. Existing `https://krikbuzz-live.vercel.app` and
+  `https://krikbuzz-live.onrender.com` serve an older, different project and
+  are **not** this codebase. Deployment-ready support was added and documented
+  in [`RAILWAY_DEPLOYMENT.md`](RAILWAY_DEPLOYMENT.md): `SERVICE_ROLE` dispatch
+  in `backend/entrypoint.sh` (api/simulator/outbox/ai-worker), `PORT` support in
+  the backend entrypoint and frontend Nginx template, `postgres://` /
+  `postgresql://` to asyncpg URL normalization for managed PostgreSQL, CSP
+  allowing a separate HTTPS/WSS API origin, migration `0005`, and exact Railway
+  service/variable/verification steps. Only manual Railway authentication
+  (dashboard login or `npx @railway/cli login`) plus project creation remains
+  before executing that runbook.

@@ -1,20 +1,27 @@
 # Krikbuzz Live — Implementation Status
 
-Last updated: **2026-12-26**
-Current phase: **Phases 0–5 complete; final submission verification sprint
-complete in the working tree (not committed or pushed pending developer
-approval; latest pushed commit `f934ef0`; Phase 6–8 not started)**
+Last updated: **2026-12-27**
+Current phase: **Phases 0–5 complete; submission fixes committed and pushed to
+`main` (`70bea88` plus follow-up provider-label/labelling/docs commit); Phase
+6–8 not started — production deployment is blocked by missing hosting
+credentials.**
 Repository branch: `main` (Phase 1 pushed at `f883598`; Phase 2 pushed at
 `2f6394e`; Phase 3 pushed at `26e8dc2`; Phase 3.1 pushed at `523afab`; Phase 4
 implementation pushed at `34f2da2`; Phase 4 final verification pushed at
-`456ae51`; Phase 5 pushed at `f934ef0`; current quota-aware moderation handling
-and submission docs are uncommitted working-tree changes).
+`456ae51`; Phase 5 pushed at `f934ef0`; Phase 5+ submission fixes/Groq provider
+pushed at `70bea88`; follow-up provider-label and docs commit pushed to `main`).
 **Submission readiness (honest):** READY for local/offline evaluator demo and
-repository handoff; **NOT READY for public/production submission** until Phase 8
-production deployment exists and live Gemini accepted/rejected moderation
-verdicts can be re-verified after the Free Tier daily quota resets (or with a
-key/project that has remaining quota). See the final submission verification
-section below and `docs/FINAL_SUBMISSION_VERIFICATION.md`.
+GitHub repository handoff; **NOT READY for public/production submission** until
+a production deployment of this codebase exists (HTTPS/WSS, managed
+PostgreSQL/Redis, production env vars) and is verified at a public URL. No
+hosting credentials or deployment config were present on the build machine;
+the existing public `krikbuzz-live.vercel.app` / `krikbuzz-live.onrender.com`
+sites serve an older, different project and are not this codebase. In the
+verified local Groq configuration, backend moderation/Ask use Groq (live
+verified) while `ai-worker` defaults to deterministic fallback to avoid
+free-tier RPM contention; Gemini provider selection is verified by override
+and tests (no valid Gemini key was available locally for a live Gemini call).
+See `docs/FINAL_SUBMISSION_VERIFICATION.md`.
 
 This file is the honest source of truth for what is implemented, how it was
 verified, and what is still missing. Nothing in later phases is started before
@@ -1639,52 +1646,53 @@ Evaluator script and failure backups: [`DEMO_GUIDE.md`](DEMO_GUIDE.md).
   because the Free Tier daily quota is exhausted; covered only by
   mocked-transport/integration tests in this sprint. Do not claim live verdict
   verification until retested after quota reset.
-- **Security/repository checks:** 204 working-tree files (202 tracked plus the 2
-  new docs) scanned for Google API keys, private key blocks, OpenAI/GitHub
-  tokens, non-empty `VAPID_PRIVATE_KEY`/`GEMINI_API_KEY` assignments and tracked
-  `.env` files → **no real secrets** (an earlier tracked-file scan found only 5
-  placeholder/instruction matches in docs/script, verified non-key);
-  `.env` ignored by `.gitignore` and excluded by `.dockerignore`; tracked env
-  file is only `.env.example`; `frontend/dist`, caches, `.venv`, `node_modules`
-  ignored; `git diff --check` clean; no deletions or important data removed;
-  latest pushed commit remains `f934ef0`; current changes uncommitted/unpushed
-  (14 modified files plus new `DEMO_GUIDE.md` and
-  `docs/FINAL_SUBMISSION_VERIFICATION.md`).
+- **Security/repository checks (updated 2026-12-27):** tracked-file scan found
+  only `.env.example` (no `.env`, `.pem`, `.key` or build artifacts);
+  `git grep`/staged-diff scan for `gsk_...`, Google `AIza...`, private key
+  blocks and hosting tokens found **no real secrets**; `.env` is ignored by
+  `.gitignore` and excluded by `.dockerignore`; `.env` holds the local Groq key
+  on `GROQ_API_KEY` with `AI_PROVIDER=groq` and is never committed. Commit
+  `70bea88` (66 files) was pushed to `origin/main`; follow-up provider-label
+  fixes and docs are in the next commit on `main`.
 
 ### Verdict and remaining blockers
 
 - **READY for local/offline evaluator demo and repository handoff:** all Phases
   0–5 features were exercised against real FastAPI/PostgreSQL/Redis/Docker data;
-  chat fails closed correctly when Gemini is unavailable/quota-exhausted and
-  grounded AI uses clearly labelled deterministic fallback; 326 backend + 71
-  frontend tests, static checks, build, Docker health and 53/53 live checks pass.
+  **329 backend + 103 frontend passed**, ruff/format/mypy clean, frontend
+  typecheck/lint/build clean, all seven Docker services healthy, live API,
+  WebSocket and predictions/leaderboard/chat/Ask checks pass; Groq provider
+  selection from root `.env` and live moderation verdicts verified; worker
+  fallback isolation prevents Groq free-tier 429s starving chat/Ask; missing/
+  failing providers fail closed or use clearly labelled deterministic fallback.
 - **NOT READY for public/production submission yet:**
   1. **Phase 8 production deployment is not implemented** — the app runs only on
      the developer's machine via local Docker Compose over HTTP; HTTPS/WSS,
      managed PostgreSQL/Redis, external secret management and a public URL do
      not exist yet.
-  2. **Live Gemini accepted/rejected chat verdicts are unverified right now**
-     due Free Tier daily quota exhaustion (20 RPD; observed `RetryInfo` ≈11295 s
-     at 04:51 UTC / ≈13:30 IST on 26 Dec 2026). After reset (or with a
-     key/project with quota), rerun `scripts/moderation_smoke.py` and one benign
-     + one abusive signed-in chat POST; never bypass moderation.
-  3. **Current fixes/docs are uncommitted and unpushed** pending explicit
-     developer approval; the latest pushed commit lacks the 26 Dec quota-aware
-     handling and docs.
-- Suggested next steps after developer approval: review diff, commit and push,
-  retest live moderation after quota reset, then approve/start Phase 8 (and any
-  required Phase 6–7 scope) before calling the competition submission fully
-  production-ready.
+  2. **No hosting credentials/config on the build machine** — no Vercel,
+     Render, Railway, Fly.io, Netlify, Heroku, AWS, GCP or Azure CLI/tokens;
+     existing public `krikbuzz-live.vercel.app` / `krikbuzz-live.onrender.com`
+     serve a different older project and must not be presented as this codebase.
+  3. **Live Gemini success calls are unverified** (no valid Gemini key locally;
+     the local key was Groq-format and moved to `GROQ_API_KEY`). Gemini provider
+     selection and all request/quota/fallback paths are covered by tests and
+     override-selection verification; live Groq moderation and Ask are verified.
+- Suggested next step: deploy current `main` using
+  `docs/RAILWAY_DEPLOYMENT.md` (exact Railway services/env/verification; only
+  manual Railway authentication/dashboard login is missing) or a single-host
+  Docker Compose VM, then verify the public URL unauthenticated
+  (health/readiness, signup/login, demo live feed + WebSocket,
+  predictions/leaderboard, chat/Ask, worker health).
 
-## Next move — developer approval required
+## Next move — production deployment
 
 Phase 6 scope (not started): PWA install/service worker, Web Push (VAPID),
 voice input and remaining competition bonus UX. Phase 7 (hardening/review) and
 Phase 8 (production deployment independent of the developer's machine, final
-submission) are also not started. The immediate local next steps pending
-developer approval are: review/approve committing and pushing the working-tree
-fixes/docs, and retest real Gemini moderation after the daily quota resets (or
-with a key/project that has remaining quota).
+submission) are also not started. Repository changes were committed and pushed
+to `origin/main` with developer authorization on 2026-12-27. The immediate
+remaining blocker is a hosting account/credentials for production deployment
+and verification of the public URL.
 
-**Awaiting explicit developer approval before starting Phase 6–8, committing,
-or pushing.**
+**Awaiting explicit developer approval before starting Phase 6–8.**
