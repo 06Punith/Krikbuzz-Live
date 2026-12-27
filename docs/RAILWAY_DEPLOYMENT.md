@@ -25,14 +25,15 @@ Create one Railway project (for example `krikbuzz-live`) and add:
 
 - **PostgreSQL** (Railway-managed; service name `Postgres` recommended)
 - **Redis** (Railway-managed; service name `Redis` recommended)
-- Five GitHub services from `06Punith/Krikbuzz-Live`, branch `main`:
+- Three GitHub services from `06Punith/Krikbuzz-Live`, branch `main` (the
+  Railway trial/free plan allows at most 5 total resources including Postgres
+  and Redis, so all three workers run in one `workers` service; on larger plans
+  they can be split using `SERVICE_ROLE=simulator`, `outbox`, or `ai-worker`):
 
 | Service | Root directory | Dockerfile | Build arg / start config | Public domain | Healthcheck |
 |---|---|---|---|---|---|
 | `backend` | repository root | `Dockerfile.backend` | `SERVICE_ROLE=api` (runs `alembic upgrade head`, then Uvicorn on Railway `$PORT`) | **Yes** | `/api/health` |
-| `simulator` | repository root | `Dockerfile.backend` | `SERVICE_ROLE=simulator` | No | none (process health) |
-| `outbox` | repository root | `Dockerfile.backend` | `SERVICE_ROLE=outbox` | No | none (process health) |
-| `ai-worker` | repository root | `Dockerfile.backend` | `SERVICE_ROLE=ai-worker` | No | none (process health) |
+| `workers` (or `simulator`) | repository root | `Dockerfile.backend` | `SERVICE_ROLE=workers` (runs simulator + outbox + ai-worker together) | No | none (process health) |
 | `frontend` | `frontend` | `Dockerfile` | Build variable `VITE_API_BASE_URL=https://<backend-domain>` | **Yes** | `/healthz` |
 
 - Generate the backend public domain first (for example
@@ -84,24 +85,10 @@ frontend HTTPS origin; wildcard `*`, `DEBUG=true` and placeholder/short
 simulator/outbox intervals and WebSocket limits have safe defaults from
 `.env.example`.
 
-### `simulator` and `outbox`
+### `workers` (or `simulator` service)
 
 ```text
-SERVICE_ROLE=simulator        # or outbox
-ENVIRONMENT=production
-DEBUG=false
-SECRET_KEY=<same production secret>
-DATABASE_URL=${{Postgres.DATABASE_URL}}
-REDIS_URL=${{Redis.REDIS_URL}}
-AI_PROVIDER=gemini
-GEMINI_API_KEY=
-GROQ_API_KEY=
-```
-
-### `ai-worker`
-
-```text
-SERVICE_ROLE=ai-worker
+SERVICE_ROLE=workers
 ENVIRONMENT=production
 DEBUG=false
 SECRET_KEY=<same production secret>
