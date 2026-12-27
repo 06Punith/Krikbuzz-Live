@@ -2,28 +2,32 @@
 
 A live T20 cricket match centre built for **India AI Open Round 2 — Full Stack Developer (Build)**.
 
-> **Current status (27 Dec 2026): Phases 0–5 implemented and verified; submission
-> fixes are committed and pushed to `main` (`70bea88`, GitHub:
-> <https://github.com/06Punith/Krikbuzz-Live>).** Accounts, server-side roles,
-> the isolated Docker stack, the T20 cricket scoring engine, persisted
-> match/ball history APIs, the autonomous `demo` simulator, the transactional
-> outbox publisher worker, Redis Pub/Sub per-match fan-out, the `/ws` WebSocket
-> live feed, the React live match centre (replay-safe reconnect/gap recovery),
-> over predictions with exactly-once settlement, the live leaderboard,
-> persistent AI-moderated fan chat, and grounded AI commentary, Ask the Match
-> and innings summaries with durable `ai_jobs` processing, deterministic
-> labelled fallbacks and an `ai-worker` are implemented against real FastAPI,
-> PostgreSQL and Redis services. AI provider selection supports **Gemini**
-> (default) and optional **Groq** (`AI_PROVIDER=groq`, verified model
-> `allam-2-7b`); with Groq configured locally, moderation and Ask use Groq while
-> `ai-worker` defaults to labelled deterministic fallback to avoid free-tier RPM
-> contention. Missing/failing providers fail closed (chat `503`) or fall back
-> honestly. **No production deployment of this codebase exists yet** (Phase 8;
-> no hosting credentials on the build machine); the older public
-> `krikbuzz-live.vercel.app` / `krikbuzz-live.onrender.com` sites serve a
-> different, older project. See [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md),
+> **Current status (27 Dec 2026): LIVE on Railway from `main` (`b2fcf28`,
+> GitHub: <https://github.com/06Punith/Krikbuzz-Live>).**
+>
+> - **Public frontend:** <https://frontend-production-0f274ead.up.railway.app>
+> - **Public backend API:** <https://backend-production-858f31ea.up.railway.app>
+>   (`/api/health`, `/api/health/ready`, `/docs`)
+> - **Demo fan login:** `demo@krikbuzz.live` / `KrikbuzzDemo2026!`
+>   (shared, non-admin fan account; or create your own at `/signup`; no default
+>   admin credentials are shipped — seed one with `scripts/seed_admin.py`).
+> - **Production verified:** all 5 Railway resources `SUCCESS`; PostgreSQL 16
+>   and Redis connected; `/api/health` exact contract and readiness green;
+>   frontend loads over HTTPS with CSP; live demo match advancing; WSS
+>   WebSocket live ball verified; auth, predictions, leaderboard, Groq-moderated
+>   chat (benign `200` / abuse `422`), scorecard/stats/commentary/summaries and
+>   admin authorization verified. Production smoke was 23/24: the Groq Ask call
+>   was rate-limited and returned the clearly labelled deterministic fallback
+>   (`provider="fallback", is_fallback=true`), never mislabelled as AI output.
+>
+> Phases 0–5 are implemented against real FastAPI, PostgreSQL and Redis
+> services with Gemini (default) / optional Groq provider support, fail-closed
+> moderation and labelled deterministic fallbacks. Local verification: 329
+> backend + 103 frontend tests. See
+> [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md),
 > [`docs/FINAL_SUBMISSION_VERIFICATION.md`](docs/FINAL_SUBMISSION_VERIFICATION.md),
-> [`DEMO_GUIDE.md`](DEMO_GUIDE.md) and [`AI_USAGE_LOG.md`](AI_USAGE_LOG.md).
+> [`DEMO_GUIDE.md`](DEMO_GUIDE.md), [`AI_USAGE_LOG.md`](AI_USAGE_LOG.md) and
+> [`docs/RAILWAY_DEPLOYMENT.md`](docs/RAILWAY_DEPLOYMENT.md).
 
 ## What works today
 

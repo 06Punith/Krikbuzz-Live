@@ -1,27 +1,29 @@
 # Krikbuzz Live — Implementation Status
 
 Last updated: **2026-12-27**
-Current phase: **Phases 0–5 complete; submission fixes committed and pushed to
-`main` (`70bea88` plus follow-up provider-label/labelling/docs commit); Phase
-6–8 not started — production deployment is blocked by missing hosting
-credentials.**
-Repository branch: `main` (Phase 1 pushed at `f883598`; Phase 2 pushed at
-`2f6394e`; Phase 3 pushed at `26e8dc2`; Phase 3.1 pushed at `523afab`; Phase 4
-implementation pushed at `34f2da2`; Phase 4 final verification pushed at
-`456ae51`; Phase 5 pushed at `f934ef0`; Phase 5+ submission fixes/Groq provider
-pushed at `70bea88`; follow-up provider-label and docs commit pushed to `main`).
-**Submission readiness (honest):** READY for local/offline evaluator demo and
-GitHub repository handoff; **NOT READY for public/production submission** until
-a production deployment of this codebase exists (HTTPS/WSS, managed
-PostgreSQL/Redis, production env vars) and is verified at a public URL. No
-hosting credentials or deployment config were present on the build machine;
-the existing public `krikbuzz-live.vercel.app` / `krikbuzz-live.onrender.com`
-sites serve an older, different project and are not this codebase. In the
-verified local Groq configuration, backend moderation/Ask use Groq (live
-verified) while `ai-worker` defaults to deterministic fallback to avoid
-free-tier RPM contention; Gemini provider selection is verified by override
-and tests (no valid Gemini key was available locally for a live Gemini call).
-See `docs/FINAL_SUBMISSION_VERIFICATION.md`.
+Current phase: **Phases 0–5 implemented, verified and deployed on Railway from
+`main` commit `b2fcf28`; Phases 6–8 (PWA/push/voice, hardening, managed prod
+deployment) remain open.**
+Repository branch: `main` (Phase 1 `f883598`; Phase 2 `2f6394e`; Phase 3
+`26e8dc2`; Phase 3.1 `523afab`; Phase 4 `34f2da2`, final verification `456ae51`;
+Phase 5 `f934ef0`; Groq provider/fixes `70bea88`; submission fixes `77da113`;
+combined workers role `b2fcf28`).
+**Submission readiness (honest): DEPLOYED and publicly verified on Railway.**
+- Frontend: https://frontend-production-0f274ead.up.railway.app (HTTP 200)
+- Backend: https://backend-production-858f31ea.up.railway.app
+  (`/api/health` exact `{"status":"ok"}`; `/api/health/ready` database + Redis
+  `ok`; all migrations `0001`–`0005` applied)
+- Demo fan login: `demo@krikbuzz.live` / `KrikbuzzDemo2026!` (fan role; no
+  default admin credentials shipped)
+- All five Railway resources `SUCCESS` (backend, frontend, combined workers
+  service running simulator/outbox/ai-worker, managed Postgres, Redis); public
+  smoke 23/24 with only Groq Ask rate-limited to an honest labelled deterministic
+  fallback; WSS live ball verified; detailed evidence in
+  `docs/FINAL_SUBMISSION_VERIFICATION.md` section 10.
+Remaining non-blocking limits: Groq free-tier rate limits can produce labelled
+fallback Ask/grounded output; live Gemini success calls remain covered by tests
+(no valid Gemini key available locally). Phases 6–7 UX/hardening scope remains
+unimplemented.
 
 This file is the honest source of truth for what is implemented, how it was
 verified, and what is still missing. Nothing in later phases is started before

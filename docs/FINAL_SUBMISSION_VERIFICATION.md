@@ -262,3 +262,29 @@ Docs:
   service/variable/verification steps. Only manual Railway authentication
   (dashboard login or `npx @railway/cli login`) plus project creation remains
   before executing that runbook.
+- **Production deployment — 27 Dec 2026 (verified):** deployed to Railway from
+  `main` commit `b2fcf28` (added combined `SERVICE_ROLE=workers` to fit the
+  trial plan's 5-resource limit; `main` tip). Project `krikbuzz-live`:
+  - **Frontend:** https://frontend-production-0f274ead.up.railway.app (HTTP 200,
+    Nginx CSP/security headers, production bundle contains the backend URL;
+    `/healthz` → `ok`).
+  - **Backend:** https://backend-production-858f31ea.up.railway.app
+    (`/api/health` → `{"status":"ok"}`; `/api/health/ready` → database + Redis
+    `ok`; `/docs` available; migrations `0001`–`0005` applied on production
+    PostgreSQL; CORS preflight and `Access-Control-Allow-Origin` verified for
+    the frontend origin).
+  - **Workers:** simulator + outbox + ai-worker healthy in combined service;
+    logs show deliveries advancing (seq >100), outbox publishing and labelled
+    deterministic AI fallbacks.
+  - **Public smoke:** demo match live, 100+ persisted balls, signup/login/me,
+    prediction submit/persisted state, leaderboard, benign Groq-moderated chat
+    `200`, abusive chat `422`, commentary/summaries/scorecard/stats, admin
+    simulate `403`/`401`, logout revocation; **WSS** live ball verified at
+    `wss://backend-production-858f31ea.up.railway.app/ws` (`seq 103 > head 102`).
+    Production smoke **23/24** — the Groq Ask request hit free-tier rate limiting
+    and truthfully returned labelled deterministic fallback
+    (`provider="fallback", is_fallback=true`); moderation still succeeded.
+  - **All Railway resources `SUCCESS`:** backend, frontend, combined workers
+    service (`simulator`), Postgres, Redis.
+  - Demo fan account created in production: `demo@krikbuzz.live` /
+    `KrikbuzzDemo2026!` (fan role, non-admin).
